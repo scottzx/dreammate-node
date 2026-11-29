@@ -31,18 +31,25 @@ async function call(
   path: string,
   body: unknown,
   options: ReportOptions,
-): Promise<Response | undefined> {
+): Promise<{ res?: Response; reason?: string }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 2_000);
   try {
-    return await fetch(`${options.baseUrl ?? AGENT_BASE}${path}`, {
+    const res = await fetch(`${options.baseUrl ?? AGENT_BASE}${path}`, {
       method,
       signal: controller.signal,
       ...(body === undefined ? {} : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
     });
-  } catch {
+    return { res };
+  } catch (err) {
     // agent 没起来是正常情况，不是错误——报备本来就是可选的。
-    return undefined;
+    // 但「连接被重置」要单独说：对端多半是把请求体判成超限了
+    // （旧版 node agent 会直接撕断连接），报成「agent 未运行」会让人查错方向。
+    const code = (err as { cause?: { code?: string } } | undefined)?.cause?.code;
+    if (code === 'ECONNRESET' || code === 'EPIPE' || code === 'UND_ERR_SOCKET') {
+      return { reason: '连接被重置：报备体可能超出 agent 的上限' };
+    }
+    return { reason: 'agent 未运行' };
   } finally {
     clearTimeout(timer);
   }
@@ -65,9 +72,13 @@ export async function reportToAgent(
       skills: loadSkillsFromDir(entry.skills),
     };
   }
-  const res = await call('POST', '/services', finalEntry, options);
-  if (!res) return { ok: false, reason: 'agent 未运行' };
-  if (!res.ok) return { ok: false, reason: `agent 返回 ${res.status}` };
+  const { res, reason } = await call('POST', '/services', finalEntry, options);
+  if (!res) return { ok: false, reason: reason ?? 'agent 未运行' };
+  if (!res.ok) {
+    const detail = await res.text().catch(() => '');
+    const why = res.status === 413 ? '报备体超出 agent 的上限（413）' : `agent 返回 ${res.status}`;
+    return { ok: false, reason: detail ? `${why}：${detail.slice(0, 120)}` : why };
+  }
   return { ok: true };
 }
 
@@ -76,8 +87,8 @@ export async function withdrawFromAgent(
   id: string,
   options: ReportOptions = {},
 ): Promise<{ ok: boolean; reason?: string }> {
-  const res = await call('DELETE', `/services/${encodeURIComponent(id)}`, undefined, options);
-  if (!res) return { ok: false, reason: 'agent 未运行' };
+  const { res, reason } = await call('DELETE', `/services/${encodeURIComponent(id)}`, undefined, options);
+  if (!res) return { ok: false, reason: reason ?? 'agent 未运行' };
   if (!res.ok) return { ok: false, reason: `agent 返回 ${res.status}` };
   return { ok: true };
 }
