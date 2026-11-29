@@ -93,25 +93,49 @@ function serviceEtag(service: RegisteredService): string {
  */
 
 function readBody(req: http.IncomingMessage, limitBytes = 64 * 1024): Promise<string> {
+  // 超限之后仍要把剩下的请求体读完（丢弃即可），然后回 413。
+  // 旧实现在这里直接 req.destroy()：连接被撕断，客户端只看到 ECONNRESET，
+  // 分不清「报备体太大」和「agent 没运行」——这正是 64 KiB 暗墙的成因。
+  // 读完再回应的另一个好处是响应能完整送达，连接也能正常复用。
+  const HARD_CEILING = 8 * 1024 * 1024;
   return new Promise((resolve, reject) => {
     let size = 0;
+    let tooLarge = false;
     const chunks: Buffer[] = [];
     req.on('data', (chunk: Buffer) => {
       size += chunk.length;
       if (size > limitBytes) {
-        reject(new Error('body too large'));
-        req.destroy();
+        tooLarge = true;
+        chunks.length = 0;
+        if (size > HARD_CEILING) {
+          reject(new RequestBodyTooLargeError(`request body exceeds ${limitBytes} bytes`));
+          req.destroy();
+        }
         return;
       }
       chunks.push(chunk);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('end', () => {
+      if (tooLarge) {
+        reject(new RequestBodyTooLargeError(`request body exceeds ${limitBytes} bytes`));
+        return;
+      }
+      resolve(Buffer.concat(chunks).toString('utf8'));
+    });
     req.on('error', reject);
   });
 }
 
 class EmbeddingRequestError extends Error {
   constructor(message: string, readonly status: number) { super(message); }
+}
+
+/**
+ * 请求体超限。必须回 413，不能断开连接——断开的话客户端只会看到 ECONNRESET，
+ * 根本不知道是「报备体太大」，会误以为是 agent 没运行。
+ */
+class RequestBodyTooLargeError extends Error {
+  constructor(message: string, readonly status = 413) { super(message); }
 }
 
 /** Bound this protocol separately from generic business-method request bodies. */
@@ -726,7 +750,7 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
           if (!local) {
             return json(res, 403, { error: 'registration is loopback-only' });
           }
-          const entry = validate(JSON.parse(await readBody(req)));
+          const entry = validate(JSON.parse(await readBody(req, 512 * 1024)));
           if (mcpSources.owns(entry.id) || entry.metadata?.mcp_source !== undefined) {
             return json(res, 409, { error: 'managed MCP services must be configured through /mcp/sources' });
           }
@@ -885,7 +909,7 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
 
         json(res, 404, { error: `no route: ${req.method} ${pathname}` });
       } catch (error: unknown) {
-        json(res, error instanceof McpSourceError || error instanceof CatalogError || error instanceof ToolNameError || error instanceof SkillProviderError ? error.status : 400,
+        json(res, error instanceof McpSourceError || error instanceof CatalogError || error instanceof ToolNameError || error instanceof SkillProviderError || error instanceof RequestBodyTooLargeError ? error.status : 400,
           { error: error instanceof Error ? error.message : String(error), ...(error instanceof ToolNameError ? { candidates: error.candidates } : {}),
             ...(error instanceof SkillProviderError ? { code: error.code } : {}) });
       }
