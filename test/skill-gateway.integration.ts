@@ -7,9 +7,9 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createAgent } from '../src/server.js';
 import { ServiceRegistry } from '../src/registry.js';
-import { callDreammateTool } from '../src/mcp.js';
+import { callDreammateTool, MCP_TOOLS } from '../src/mcp.js';
 import type { NodeDirectory } from '../src/node-directory.js';
-import { serveSkillService } from '@1agents/skill-manager';
+import { serveSkillService, SkillSourceManager } from '@1agents/skill-manager';
 
 const fixtureDescription = 'Create a Three.js scene from CAD drawings and verify the result';
 const bodyMarker = 'PRIVATE_BODY_ONLY: read every prerequisite before building the scene.';
@@ -276,7 +276,7 @@ test('project skills: non-loopback clients can read published catalogs but canno
   const loaded = await fetch(`${remote}/skills/${encodeURIComponent(card.id)}?revision=${card.revision}`);
   assert.equal(loaded.status, 200);
   assert.equal((await loaded.json() as { content: string }).content, markdown('cad-scene'));
-  for (const method of ['sources', 'add_source', 'remove_source', 'refresh_sources', 'discover_sources']) {
+  for (const method of ['copy', 'sources', 'add_source', 'remove_source', 'refresh_sources', 'discover_sources']) {
     for (const [route, payload] of [
       ['/services/dreammate-skill-manager/invoke', { method, params: {} }],
       [`/capabilities/${method}/invoke`, { params: {} }],
@@ -289,4 +289,58 @@ test('project skills: non-loopback clients can read published catalogs but canno
     }
   }
   assert.equal((await post(remote, '/services/dreammate-skill-manager/invoke', { method: 'catalog', params: {} })).status, 200);
+});
+
+test('project skills: copy lives inside skill-manager service (not top-level MCP_TOOLS) and copies local/remote skills into caller pwd/.agents/skills', { timeout: 20000 }, async t => {
+  assert.equal(MCP_TOOLS.some(tool => tool.name === 'dreammate_copy_skill'), false,
+    'copy must remain a skill-manager submodule method instead of a top-level MCP tool');
+  const first = await fixture(t);
+  const second = await fixture(t);
+  await fs.writeFile(path.join(second.skillDirectory, 'SKILL.md'), markdown('cad-scene', 'Remote second node workflow.'));
+  const callerPwd = await fs.mkdtemp(path.join(os.tmpdir(), 'dreammate-caller-pwd-'));
+  t.after(() => fs.rm(callerPwd, { recursive: true, force: true }));
+
+  // 1. Copy local skill via dreammate_invoke -> dreammate-skill-manager.copy
+  const foundLocal = await search(first.base);
+  const localCard = foundLocal.results[0];
+  const copiedLocal = await callDreammateTool('dreammate_invoke', {
+    node: 'localhost',
+    service_id: 'dreammate-skill-manager',
+    method: 'copy',
+    params: { skill_id: localCard.id, revision: localCard.revision, cwd: callerPwd },
+  }, options(first.base));
+  assert.equal(copiedLocal.isError, undefined, JSON.stringify(dataOf(copiedLocal)));
+  const localInfo = dataOf(copiedLocal);
+  assert.equal(localInfo.status, 'copied');
+  assert.equal(localInfo.target_dir, path.join(callerPwd, '.agents', 'skills', 'cad-scene'));
+  assert.deepEqual(localInfo.files, ['SKILL.md', 'references/guide.md', 'scripts/check.py']);
+  assert.equal(await fs.readFile(path.join(localInfo.target_dir, 'scripts', 'check.py'), 'utf8'), 'print("original fixture script")\n');
+
+  // Re-scanning copied workspace must preserve the exact same revision
+  const localManager = new SkillSourceManager({ storagePath: false, autoDiscover: false });
+  await localManager.add({ name: 'copied-ws', project: callerPwd });
+  const localCatalog = await localManager.catalog();
+  assert.equal(localCatalog.skills.length, 1);
+  assert.equal(localCatalog.skills[0]!.revision, localCard.revision);
+
+  // 2. Copy remote node skill via local dreammate-skill-manager.copy with `node` pointing to second gateway
+  const foundRemote = await search(second.base);
+  const remoteCard = foundRemote.results[0];
+  const copiedRemote = await callDreammateTool('dreammate_invoke', {
+    node: 'localhost',
+    service_id: 'dreammate-skill-manager',
+    method: 'copy',
+    params: {
+      skill_id: remoteCard.id,
+      revision: remoteCard.revision,
+      node: second.base,
+      cwd: callerPwd,
+      name: 'cad-scene-remote',
+    },
+  }, options(first.base));
+  assert.equal(copiedRemote.isError, undefined, JSON.stringify(dataOf(copiedRemote)));
+  const remoteInfo = dataOf(copiedRemote);
+  assert.equal(remoteInfo.status, 'copied');
+  assert.equal(remoteInfo.origin_gateway, second.base);
+  assert.match(await fs.readFile(path.join(remoteInfo.target_dir, 'SKILL.md'), 'utf8'), /Remote second node workflow/);
 });

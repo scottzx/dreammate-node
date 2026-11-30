@@ -2,6 +2,11 @@
 
 本文件只记录 `@1agents/skill-manager` 的版本，与 DreamMate Node 独立维护。
 
+## Unreleased
+
+- 新增独立复制子模块 `copySkillToWorkspace`（`src/copy.ts`），支持将本机或远端节点上指定 `revision` 的完整 Skill 包（指南、文本与二进制资源）一键原子复制到调用方工作目录 `<cwd>/.agents/skills/<name>/`，并写入 `.dreammate-skill-copy.json` 实现幂等检查、未修改副本升级与本地修改/符号链接保护。
+- 在 `dreammate-skill-manager` 服务中新增 `copy` 方法（纳入 `metadata.local_only_methods`，仅限本机回环调用，不单独暴露为顶层 MCP 工具），同时在 `dreammate-skills` CLI 中新增 `copy` 子命令（默认写入当前 `pwd/.agents/skills/<name>/`）。
+
 ## 0.2.1 — 2026-10-22
 
 - 将 macOS 用户服务设为 Interactive，避免后台 CPU 和 I/O 限流导致健康检查、目录读取及语义技能检索在进入模型前超时。

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { SkillSourceManager, SkillSourceError } from './manager.js';
+import { copySkillToWorkspace, isValidSkillDirectoryName, SkillCopyError } from './copy.js';
 import { serveSkillService } from './service.js';
 import { installSkillService, uninstallSkillService, skillServiceStatus } from './daemon.js';
 
@@ -18,6 +19,8 @@ export const SKILL_MANAGER_USAGE = `dreammate-skills — 独立管理本机 Skil
   remove SOURCE_ID               移除来源，保留技能原文件
   read --skill ID --revision HASH [--resource relative/path]
                                  按版本读取完整指南或指定资源
+  copy --skill ID --revision HASH [--node NODE] [--agent URL] [--cwd PATH] [--name DIR] [--overwrite]
+                                 一键复制完整技能包到当前工作目录 .agents/skills/ 下
   serve [--port 36909] [--agent URL] [--no-projects] [--no-register]
                                  独立运行技能服务，向本机 Node 报备并自动重连
   install [--port 36909] [--agent URL] [--no-projects]
@@ -36,6 +39,7 @@ const OPTIONS = {
   name: { type: 'string' }, dir: { type: 'string' }, project: { type: 'string' },
   config: { type: 'string' }, 'no-projects': { type: 'boolean' },
   skill: { type: 'string' }, revision: { type: 'string' }, resource: { type: 'string' },
+  node: { type: 'string' }, cwd: { type: 'string' }, overwrite: { type: 'boolean' },
   port: { type: 'string' }, agent: { type: 'string' }, 'no-register': { type: 'boolean' },
   help: { type: 'boolean', short: 'h' },
 } as const;
@@ -61,8 +65,13 @@ function failedResult(value: unknown): boolean {
 }
 
 function reportError(error: unknown, code: string): void {
-  const result = { error: error instanceof Error ? error.message : String(error), code,
-    ...(error instanceof SkillSourceError ? { status: error.status } : {}) };
+  const resolvedCode = error instanceof SkillCopyError ? error.code : code;
+  const result = {
+    ...(error instanceof SkillCopyError ? error.extra : {}),
+    error: error instanceof Error ? error.message : String(error),
+    code: resolvedCode,
+    ...(error instanceof SkillSourceError ? { status: error.status } : {}),
+  };
   const serialized = JSON.stringify(result);
   console.log(serialized);
   console.error(serialized);
@@ -77,6 +86,10 @@ export async function runSkillManagerCli(argv: string[]): Promise<number> {
   let skillId: string | undefined;
   let revision: string | undefined;
   let resource: string | undefined;
+  let copyNode: string | undefined;
+  let copyCwd: string | undefined;
+  let copyName: string | undefined;
+  let copyOverwrite = false;
   let projects = true;
   let port = 36909;
   let agentUrl: string | undefined;
@@ -88,11 +101,13 @@ export async function runSkillManagerCli(argv: string[]): Promise<number> {
     const { values, positionals } = parsed;
     if (values.help || positionals.length === 0) { console.log(SKILL_MANAGER_USAGE); return 0; }
     command = positionals[0]!;
-    if (!['discover', 'sources', 'list', 'add', 'remove', 'read', 'serve', 'install', 'uninstall', 'status'].includes(command)) {
-      throw new Error('子命令必须是 discover、sources、list、add、remove、read、serve、install、uninstall 或 status');
+    if (!['discover', 'sources', 'list', 'add', 'remove', 'read', 'copy', 'serve', 'install', 'uninstall', 'status'].includes(command)) {
+      throw new Error('子命令必须是 discover、sources、list、add、remove、read、copy、serve、install、uninstall 或 status');
     }
     if (positionals.length !== (command === 'remove' ? 2 : 1)) throw new Error('子命令参数数量无效');
-    const allowed = command === 'add' ? ['name', 'dir', 'project'] : command === 'read' ? ['skill', 'revision', 'resource']
+    const allowed = command === 'add' ? ['name', 'dir', 'project']
+      : command === 'read' ? ['skill', 'revision', 'resource']
+      : command === 'copy' ? ['skill', 'revision', 'node', 'agent', 'cwd', 'name', 'overwrite']
       : command === 'discover' ? ['no-projects'] : command === 'serve' ? ['port', 'agent', 'no-projects', 'no-register']
         : command === 'install' ? ['port', 'agent', 'no-projects'] : command === 'status' ? ['port'] : [];
     for (const key of Object.keys(values)) if (!(key === 'config' && command !== 'uninstall' && command !== 'status') && !allowed.includes(key)) {
@@ -107,16 +122,33 @@ export async function runSkillManagerCli(argv: string[]): Promise<number> {
     } else if (command === 'remove') {
       sourceId = positionals[1]!;
       if (!/^skills-[A-Za-z0-9_-]{1,64}$/.test(sourceId)) throw new Error('来源 ID 必须是 skills- 加有效的来源名称');
-    } else if (command === 'read') {
+    } else if (command === 'read' || command === 'copy') {
       skillId = values.skill;
       if (!skillId?.trim() || skillId.length > 256 || skillId.includes('\0')) throw new Error('--skill 必须是非空技能 ID（最多 256 字符）');
       if (!values.revision || !/^[a-fA-F0-9]{64}$/.test(values.revision)) throw new Error('--revision 必须是 64 位十六进制 SHA256 内容版本');
       revision = values.revision.toLowerCase();
-      resource = values.resource;
-      if (resource !== undefined && (!resource || resource.length > 1024 || resource.includes('\0') || resource.includes('\\')
-        || path.posix.isAbsolute(resource) || /^[A-Za-z]:/.test(resource)
-        || resource.split('/').some(part => !part || part === '.' || part === '..'))) {
-        throw new Error('--resource 必须是无 .. 的包内相对文件路径');
+      if (command === 'read') {
+        resource = values.resource;
+        if (resource !== undefined && (!resource || resource.length > 1024 || resource.includes('\0') || resource.includes('\\')
+          || path.posix.isAbsolute(resource) || /^[A-Za-z]:/.test(resource)
+          || resource.split('/').some(part => !part || part === '.' || part === '..'))) {
+          throw new Error('--resource 必须是无 .. 的包内相对文件路径');
+        }
+      } else {
+        if (values.node !== undefined) {
+          if (!values.node.trim() || values.node.length > 512 || values.node.includes('\0') || values.node === 'all' || values.node === '@client') {
+            throw new Error('--node 必须是单个节点名称、IP 或网关 URL');
+          }
+          copyNode = values.node.trim();
+        }
+        copyCwd = values.cwd === undefined ? process.cwd() : expandedPath(values.cwd, '--cwd');
+        if (values.name !== undefined) {
+          if (!isValidSkillDirectoryName(values.name)) {
+            throw new Error('--name 必须是合法的单层目录名（不能以 . 开头或包含路径分隔符）');
+          }
+          copyName = values.name;
+        }
+        copyOverwrite = Boolean(values.overwrite);
       }
     }
     projects = !values['no-projects'];
@@ -170,6 +202,16 @@ export async function runSkillManagerCli(argv: string[]): Promise<number> {
     else if (command === 'list') result = await manager.catalog();
     else if (command === 'add') result = await manager.add(source!);
     else if (command === 'remove') result = await manager.remove(sourceId!);
+    else if (command === 'copy') result = await copySkillToWorkspace({
+      skillId: skillId!,
+      revision: revision!,
+      cwd: copyCwd!,
+      node: copyNode,
+      name: copyName,
+      overwrite: copyOverwrite,
+      manager,
+      agentUrl,
+    });
     else result = await manager.read(skillId!, revision!, resource);
     console.log(JSON.stringify(result, null, 2));
     return failedResult(result) ? 1 : 0;

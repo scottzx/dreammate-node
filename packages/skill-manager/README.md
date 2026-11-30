@@ -32,7 +32,7 @@ dreammate-skills uninstall
 
 Node 与 Manager 各自管理进程。卸载守护进程保留来源配置和技能原件。没有受支持的系统托管环境时，使用前台 `serve` 或已有进程管理器。
 
-报备包含 `metadata.skill_provider.protocol = "dreammate.skills.v1"`，声明 `catalog`、`read`、`sources`、`add_source`、`remove_source`、`refresh_sources`、`discover_sources` 方法。管理来源的方法列入 `metadata.local_only_methods`，Node 的通用调用入口也只允许从 loopback 发起这些方法。Node 的 `/skills` 和 `/skills/sources` 兼容路径转发到该服务；没有提供者时返回 HTTP 503，Node 不承担目录扫描或来源配置。
+报备包含 `metadata.skill_provider.protocol = "dreammate.skills.v1"`，声明 `catalog`、`read`、`copy`、`sources`、`add_source`、`remove_source`、`refresh_sources`、`discover_sources` 方法。`copy` 与管理来源的方法列入 `metadata.local_only_methods`，Node 的通用调用入口也只允许从 loopback 发起这些方法。Node 的 `/skills` 和 `/skills/sources` 兼容路径转发到该服务；没有提供者时返回 HTTP 503，Node 不承担目录扫描或来源配置。
 
 ```bash
 # 下面命令由 Node 转发给已经报备的 Manager
@@ -48,6 +48,8 @@ dreammate-skills sources
 dreammate-skills list
 dreammate-skills read --skill '检索返回的技能ID' --revision '检索返回的SHA256'
 dreammate-skills read --skill '技能ID' --revision 'SHA256' --resource references/stages.md
+# 一键复制完整技能包到当前工作目录 .agents/skills/<name>/（支持本机或指定 --node 远端节点）
+dreammate-skills copy --skill '技能ID' --revision 'SHA256' [--node DEVICE] [--cwd PATH] [--name DIR] [--overwrite]
 ```
 
 `discover` 自动登记当前设备已有的常见共享目录，并通过本机 `1session projects` 获取工作目录，再检查各项目的约定技能位置。未安装 `1session` 时，共享目录发现仍会完成，并在 JSON 中返回项目发现状态和诊断；使用 `--no-projects` 可只扫描共享目录。

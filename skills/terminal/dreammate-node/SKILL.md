@@ -39,12 +39,14 @@ dreammate-node cli invoke --agent http://GATEWAY:36908 --node DEVICE --service S
 ```sh
 dreammate-node cli read-skill --agent http://GATEWAY:36908 --node DEVICE --skill SKILL_ID --revision HASH
 dreammate-node cli read-skill --agent http://GATEWAY:36908 --node DEVICE --skill SKILL_ID --revision HASH --resource references/stages.md
+# 需要把完整技能包一键复制到当前工作目录 .agents/skills/<name>/ 时，通过本机 dreammate-skill-manager 的 copy 方法（或 dreammate-skills copy）：
+dreammate-node cli invoke --agent http://127.0.0.1:36908 --service dreammate-skill-manager --method copy --params '{"skill_id":"SKILL_ID","revision":"HASH","node":"DEVICE","cwd":"/abs/agent/pwd"}'
 ```
 
-占位参数替换为真实搜索结果；相对资源路径去除 Markdown 的 `#锚点`。先读完整主指南，再按需读取资源。
-HTTP 409 / `SKILL_REVISION_CHANGED` 表示源文件已变更，重新搜索并读新版本，不混用新旧脚本与指南。
-来源目录原件不复制到客户端，读取不会安装或执行脚本。根据指南确认实际执行设备、依赖和文件可达性。
-MCP 对应 `dreammate_search_skills` → `dreammate_read_skill`。目录返回 `partial` / `unsupported` 时说明覆盖限制。
+占位参数替换为真实搜索结果；相对资源路径去除 Markdown 的 `#锚点`。仅按需查看时先读完整主指南再读资源；需要在本地工作目录保留完整副本供当前 Agent 直接使用时，调用本机 `dreammate-skill-manager` 服务的 `copy` 方法（或运行 `dreammate-skills copy --skill SKILL_ID --revision HASH [--node DEVICE]`，默认复制到当前 `pwd/.agents/skills/<技能名>/`，写入 `.dreammate-skill-copy.json` 记录版本与来源，不覆盖用户修改过的目录）。`copy` 属于 `skill-manager` 子模块且仅限本机回环调用，不单独暴露为顶层 MCP 工具。
+HTTP 409 / `SKILL_REVISION_CHANGED` 表示源文件已变更，重新搜索并读/复制新版本，不混用新旧脚本与指南。
+读取和复制都不会自动执行脚本。根据指南确认实际执行设备、依赖和文件可达性。
+MCP 对应 `dreammate_search_skills` → `dreammate_read_skill`；需要复制到本地 `<pwd>/.agents/skills/` 时用 `dreammate_invoke` 调用本机 `dreammate-skill-manager` 的 `copy` 方法并传入调用方 `cwd`。目录返回 `partial` / `unsupported` 时说明覆盖限制。
 技能目录每次页面读取最多 10 秒，整个节点最多 30 秒、5 页；暂时的只读页面错误可重试一次。后续页失败会保留已读取的摘要并标记 partial，不能把部分目录解释为完整覆盖。
 用户要求发布项目技能时，在原件所在设备用 `dreammate-node skills add --name NAME --project /absolute/project`；
 项目扫描 `.agents/skills`、`.claude/skills`、`skills`。共享或单个技能包用 `--dir /absolute/skills`。

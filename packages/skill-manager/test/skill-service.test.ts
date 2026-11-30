@@ -116,7 +116,7 @@ test('independent provider exposes versioned catalog/read and strict source mana
   assert.equal((await invoke(base, 'remove_source', { id: 'skills-tesla' })).status, 200);
   assert.deepEqual((await data<{ sources: SkillSourceStatus[] }>(invoke(base, 'sources'))).sources, []);
   assert.equal(fs.existsSync(path.join(f.source, skill.name, 'SKILL.md')), true);
-  assert.deepEqual(service.descriptor.metadata.local_only_methods, ['sources', 'add_source', 'remove_source', 'refresh_sources', 'discover_sources']);
+  assert.deepEqual(service.descriptor.metadata.local_only_methods, ['copy', 'sources', 'add_source', 'remove_source', 'refresh_sources', 'discover_sources']);
   assert.equal(service.descriptor.metadata.skill_provider.protocol, 'dreammate.skills.v1');
   for (const descriptor of Object.values(SKILL_SERVICE_METHODS)) {
     assert.equal(descriptor.parameters.type, 'object');
@@ -137,6 +137,11 @@ test('provider rejects unknown fields, wrong parameter types, invalid versions a
     ['discover_sources', { sessionCommand: '/bin/sh' }], ['read', { skill_id: 'valid', revision: 'old' }],
     ['read', { skill_id: 'valid', revision: 'a'.repeat(64), resource: '../private' }],
     ['read', { skill_id: 'valid', revision: 'a'.repeat(64), resource: '/private' }],
+    ['copy', { skill_id: 'valid', revision: 'a'.repeat(64) }],
+    ['copy', { skill_id: 'valid', revision: 'old', cwd: f.root }],
+    ['copy', { skill_id: 'valid', revision: 'a'.repeat(64), cwd: f.root, name: '../escape' }],
+    ['copy', { skill_id: 'valid', revision: 'a'.repeat(64), cwd: f.root, overwrite: 'yes' }],
+    ['copy', { skill_id: 'valid', revision: 'a'.repeat(64), cwd: f.root, extra: 1 }],
   ];
   for (const [method, params] of invalid) assert.equal((await invoke(base, method, params)).status, 400, `${method}: ${JSON.stringify(params)}`);
   assert.equal((await invoke(base, 'unknown')).status, 404);

@@ -3,6 +3,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { SkillSourceError, SkillSourceManager, type SkillSourceManagerOptions } from './manager.js';
+import { copySkillToWorkspace, isValidSkillDirectoryName, SkillCopyError } from './copy.js';
 
 export const SKILL_PROVIDER_PROTOCOL = 'dreammate.skills.v1';
 export const SKILL_SERVICE_ID = 'dreammate-skill-manager';
@@ -25,6 +26,15 @@ export const SKILL_SERVICE_METHODS: Record<string, SkillServiceMethod> = {
   read: { description: 'Read the complete guide or a package resource at an exact content revision.',
     parameters: schema({ skill_id: { type: 'string', minLength: 1, maxLength: 256 }, revision: { type: 'string', pattern: '^[a-fA-F0-9]{64}$' },
       resource: { type: 'string', minLength: 1, maxLength: 1024 } }, ['skill_id', 'revision']) },
+  copy: { description: 'Copy a complete versioned skill package (guide and all resources) into <cwd>/.agents/skills/<name>/ for the calling agent. Supports local skills or remote nodes, preserves unmodified-copy protection via .dreammate-skill-copy.json, and never executes scripts.',
+    parameters: schema({
+      skill_id: { type: 'string', minLength: 1, maxLength: 256, description: 'Skill ID from catalog or search results' },
+      revision: { type: 'string', pattern: '^[a-fA-F0-9]{64}$', description: 'Exact 64-char SHA256 revision from search results' },
+      cwd: { type: 'string', minLength: 1, maxLength: 4096, description: 'Calling agent working directory (pwd, absolute path or ~/); copied to <cwd>/.agents/skills/<name>/' },
+      node: { type: 'string', minLength: 1, maxLength: 512, description: 'Optional source node name, IP, or gateway URL; omit or use localhost for this machine' },
+      name: { type: 'string', minLength: 1, maxLength: 128, description: 'Optional target directory name under .agents/skills/' },
+      overwrite: { type: 'boolean', default: false, description: 'Overwrite an existing locally modified or unmanaged directory (default false)' },
+    }, ['skill_id', 'revision', 'cwd']) },
   sources: { description: 'List local skill source directories and their scan status.', parameters: schema() },
   add_source: { description: 'Publish one local skill directory or the skill directories within a project.',
     parameters: { ...schema({ name: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,64}$' }, dir: { type: 'string', minLength: 1, maxLength: 4096 },
@@ -84,7 +94,7 @@ function sourceId(value: unknown): string {
   return value;
 }
 
-async function invoke(manager: SkillSourceManager, method: string, value: unknown): Promise<unknown> {
+async function invoke(manager: SkillSourceManager, method: string, value: unknown, agentUrl: string): Promise<unknown> {
   if (method === 'catalog') {
     const input = parameters(value, ['limit', 'offset']);
     const limit = input.limit ?? 200;
@@ -107,6 +117,33 @@ async function invoke(manager: SkillSourceManager, method: string, value: unknow
       throw new SkillSourceError(400, 'Resource must be a package-relative path');
     }
     return manager.read(input.skill_id, input.revision.toLowerCase(), input.resource as string | undefined);
+  }
+  if (method === 'copy') {
+    const input = parameters(value, ['skill_id', 'revision', 'cwd', 'node', 'name', 'overwrite']);
+    if (typeof input.skill_id !== 'string' || !input.skill_id.trim() || input.skill_id.length > 256 || input.skill_id.includes('\0')
+      || typeof input.revision !== 'string' || !/^[a-fA-F0-9]{64}$/.test(input.revision)
+      || typeof input.cwd !== 'string' || !input.cwd.trim() || input.cwd.length > 4096 || input.cwd.includes('\0')) {
+      throw new SkillSourceError(400, 'skill_id, SHA256 revision and cwd are required');
+    }
+    if (input.node !== undefined && (typeof input.node !== 'string' || !input.node.trim() || input.node.length > 512 || input.node.includes('\0'))) {
+      throw new SkillSourceError(400, 'node must be a non-empty node name, IP or gateway URL');
+    }
+    if (input.name !== undefined && (typeof input.name !== 'string' || !isValidSkillDirectoryName(input.name))) {
+      throw new SkillSourceError(400, 'name must be a safe single directory name');
+    }
+    if (input.overwrite !== undefined && typeof input.overwrite !== 'boolean') {
+      throw new SkillSourceError(400, 'overwrite must be a boolean');
+    }
+    return copySkillToWorkspace({
+      skillId: input.skill_id,
+      revision: input.revision.toLowerCase(),
+      cwd: input.cwd,
+      node: input.node as string | undefined,
+      name: input.name as string | undefined,
+      overwrite: input.overwrite as boolean | undefined,
+      manager,
+      agentUrl,
+    });
   }
   if (method === 'sources') { parameters(value, []); return { sources: await manager.list() }; }
   if (method === 'add_source') {
@@ -190,14 +227,18 @@ export function createSkillService(options: SkillServiceOptions = {}): SkillServ
         || (payload.capability !== undefined && typeof payload.capability !== 'string')) {
         throw new SkillSourceError(400, 'Invocation requires method and params');
       }
-      return json(res, 200, await invoke(manager, payload.method, payload.params === undefined ? {} : payload.params));
+      return json(res, 200, await invoke(manager, payload.method, payload.params === undefined ? {} : payload.params, base));
     })().catch(error => {
       if (res.destroyed || res.writableEnded) return;
+      if (error instanceof SkillCopyError) {
+        json(res, error.status, { ...error.extra, error: error.message, code: error.code });
+        return;
+      }
       json(res, error instanceof SkillSourceError ? error.status : 500,
         { error: error instanceof Error ? error.message : String(error), code: error instanceof SkillSourceError ? 'SKILL_SOURCE_ERROR' : 'SKILL_SERVICE_ERROR' });
     });
   });
-  server.requestTimeout = 10_000;
+  server.requestTimeout = 65_000;
   server.headersTimeout = 10_000;
 
   const descriptor = (): SkillServiceRegistration => ({
@@ -205,7 +246,7 @@ export function createSkillService(options: SkillServiceOptions = {}): SkillServ
     port: (server.address() as AddressInfo | null)?.port ?? port,
     reachability: 'localhost', health: '/health', execution: 'http', methods: SKILL_SERVICE_METHODS,
     metadata: { skill_provider: { protocol: SKILL_PROVIDER_PROTOCOL, instance_id: instance }, invoke_timeout_ms: 65_000,
-      local_only_methods: ['sources', 'add_source', 'remove_source', 'refresh_sources', 'discover_sources'] },
+      local_only_methods: ['copy', 'sources', 'add_source', 'remove_source', 'refresh_sources', 'discover_sources'] },
   });
 
   async function request(method: string, route: string, input?: unknown, headers: Record<string, string> = {}): Promise<{ ok: boolean; status: number; data?: unknown; etag?: string }> {

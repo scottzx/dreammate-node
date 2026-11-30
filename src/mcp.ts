@@ -310,7 +310,7 @@ function boundedEvidence(evidence: Awaited<ReturnType<typeof discoverServices>>[
 export const MCP_TOOLS: Tool[] = [
   {
     name: 'dreammate_search_skills',
-    description: '按任务跨节点检索项目或独立目录发布的 Skill，只返回名称、用途、来源和内容版本；关键词检索可用时结合已发现的本地向量模型。选中后用 dreammate_read_skill 读取完整指南及按需资源。搜索不会安装技能或执行脚本。',
+    description: '按任务跨节点检索项目或独立目录发布的 Skill，只返回名称、用途、来源和内容版本；关键词检索可用时结合已发现的本地向量模型。选中后用 dreammate_read_skill 读取完整指南及按需资源；如需一键复制到本地 .agents/skills/，可调用本机 dreammate-skill-manager 服务的 copy 方法。搜索不会安装技能或执行脚本。',
     inputSchema: { type: 'object', properties: {
       query: { type: 'string', minLength: 1, maxLength: 2000, description: '任务描述或技能名称，不能为空' },
       node: { type: 'string', default: 'all', description: '默认跨已知节点；localhost 限定入口网关，也可指定节点名、IP 或 URL' },

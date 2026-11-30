@@ -64,6 +64,7 @@ dreammate-node cli read-skill --node DEVICE --skill SKILL_ID --revision HASH --r
 
 使用真实结果替换占位值。先读主指南，再读用到的相对资源路径；Markdown 链接去掉 `#锚点`。
 HTTP 409 / `SKILL_REVISION_CHANGED` 时重新搜索。技能留在原设备，读取不会安装或执行脚本；
+若本机已安装 `@1agents/skill-manager`，可用 `dreammate-skills copy --skill SKILL_ID --revision HASH --node DEVICE` 复制到当前 `pwd/.agents/skills/<name>/`；
 涉及设备软件或 CAD 环境的任务继续使用对应设备的业务服务，不假定这些脚本能在 iSH 运行。
 技能来源由原设备独立运行的 Skill Manager 管理，它向本机 Node 报备；Node 负责代理读取，双方分别安装和运行。
 iSH 远程读取时不运行 `skills add`，不安装或启动本机 Manager。
