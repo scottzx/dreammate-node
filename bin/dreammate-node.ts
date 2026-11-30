@@ -24,7 +24,7 @@ const USAGE = `dreammate-node — DreamMate Network 本机 node agent
 
   dreammate-node [--host 0.0.0.0] [--port ${NODE_AGENT_PORT}]   前台跑
   dreammate-node cli <nodes|search|search-skills|read-skill|services|inspect|invoke|manage|tools>  一次性调用（cli --help）
-  dreammate-node mcp [--agent http://127.0.0.1:${NODE_AGENT_PORT}] [--mcp-config PATH|none]
+  dreammate-node mcp [--agent http://127.0.0.1:${NODE_AGENT_PORT}] [--mcp-config PATH|none] [--no-access-control]
                                                            MCP Stdio；私有配置默认 ~/.1agents/mcp-client.json
   dreammate-node mcp --transport http [--port 8787] [--agent URL] --api-key TOKEN
                                                            本机回环 Streamable HTTP，无会话；不监听公网
@@ -120,12 +120,17 @@ try {
         'mcp-config': { type: 'string' },
         transport: { type: 'string' },
         'api-key': { type: 'string' },
+        'no-access-control': { type: 'boolean' },
       } });
       const transport = values.transport ?? 'stdio';
       if (transport === 'stdio') {
         const { runMcpServer } = await import('../src/mcp.js');
         const agentUrl = values.agent ?? `http://127.0.0.1:${values.port ?? port}`;
-        await runMcpServer({ agentUrl, mcpConfig: values['mcp-config'] });
+        const envExpose = process.env.DREAMMATE_EXPOSE_ACCESS_CONTROL?.trim().toLowerCase();
+        const exposeAccessControl = values['no-access-control'] || envExpose === '0' || envExpose === 'false'
+          ? false
+          : undefined;
+        await runMcpServer({ agentUrl, mcpConfig: values['mcp-config'], exposeAccessControl });
       } else if (transport === 'http') {
         const { startMcpHttpServer } = await import('../src/mcp-http.js');
         const apiKey = values['api-key'] ?? process.env.DREAMMATE_MCP_API_KEY ?? '';

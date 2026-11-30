@@ -55,7 +55,7 @@ try {
     '--workspace=@1agents/artifact-index', '--pack-destination', artifacts]));
   assert.ok(!gateway.files.some(file => /^(?:dist\/)?packages\//.test(file.path)),
     'Node must not embed independent workspace implementations');
-  for (const embedded of ['vendor/dsh/index.js', 'vendor/dsh/row-config.js', 'vendor/dsh/service-worker.js', 'vendor/dsh/cordis.patch.yml', 'vendor/dsh/client.js', 'vendor/dsh/yima-tailnet-trust.mjs', 'vendor/dsh/yima-shared-loopback.mjs']) {
+  for (const embedded of ['vendor/dsh/index.js', 'vendor/dsh/row-config.js', 'vendor/dsh/service-worker.js', 'vendor/dsh/acp-mcp-stdio.js', 'vendor/dsh/cordis.patch.yml', 'vendor/dsh/client.js', 'vendor/dsh/yima-tailnet-trust.mjs', 'vendor/dsh/yima-shared-loopback.mjs']) {
     assert.ok(gateway.files.some(file => file.path === embedded), `Node tarball must include ${embedded}`);
   }
   assert.equal(gatewayManifest.dsh?.bundle?.patch, './vendor/dsh/cordis.patch.yml');
@@ -98,6 +98,13 @@ assert.equal(fs.existsSync('node_modules/@1agents/dreammate-node/vendor/dsh/yima
 assert.equal(patch.includes("name: '@1agents/dreammate-node/yima-shared-loopback'"), true);
 assert.equal(fs.existsSync('node_modules/@1agents/dreammate-node/vendor/dsh/yima-shared-loopback.mjs'), true);
 assert.equal(fs.existsSync('node_modules/@1agents/dreammate-node/vendor/dsh/client.js'), true);
+assert.equal(fs.existsSync('node_modules/@1agents/dreammate-node/vendor/dsh/acp-mcp-stdio.js'), true);
+const embeddedDsh = await import('./node_modules/@1agents/dreammate-node/vendor/dsh/index.js');
+assert.equal(embeddedDsh.ACP_MCP_SERVICE, 'oneagentsAcpMcp');
+const acpSpec = embeddedDsh.buildAcpMcpServer({ serviceUrl: 'http://127.0.0.1:36908' });
+assert.equal(acpSpec.name, 'dreammate-node');
+assert.equal('type' in acpSpec, false);
+assert.equal(acpSpec.args[0].endsWith('/node_modules/@1agents/dreammate-node/vendor/dsh/acp-mcp-stdio.js'), true);
 assert.equal(pkg.exports['./client'].default, './vendor/dsh/client.js');
 const nodeClient = await import('@1agents/dreammate-node/client');
 assert.equal(typeof nodeClient.reportToAgent, 'function');

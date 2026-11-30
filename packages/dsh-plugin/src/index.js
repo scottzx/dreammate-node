@@ -3,11 +3,15 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 import { acquireService, resolveServiceOptions } from './service-process.js';
 import { registerRowConfigRpc } from './row-config.js';
 
 export const name = 'dreammate-node';
 export const inject = ['tools'];
+export const ACP_MCP_SERVICE = 'oneagentsAcpMcp';
+export const ACP_MCP_SERVER_NAME = 'dreammate-node';
+const ACP_MCP_STDIO_ENTRY = fileURLToPath(new URL('./acp-mcp-stdio.js', import.meta.url));
 
 // Keep the complete MCP envelope, including structuredContent and non-text blocks.
 // DSH's native tool output is JSON; nothing is silently flattened or discarded.
@@ -30,6 +34,32 @@ function normalizeResult(name, result) {
     } catch { /* Ordinary non-MCP business output keeps its original envelope. */ }
   }
   return result;
+}
+
+/** Build ACP v1 McpServerStdio descriptor (intentionally omitting `type` for claude-agent-acp compatibility). */
+export function buildAcpMcpServer(options, entry = ACP_MCP_STDIO_ENTRY) {
+  return {
+    name: ACP_MCP_SERVER_NAME,
+    command: process.execPath,
+    args: [entry, '--agent', options.serviceUrl],
+    env: [
+      { name: 'ELECTRON_RUN_AS_NODE', value: '1' },
+      { name: 'DREAMMATE_EXPOSE_ACCESS_CONTROL', value: '0' },
+    ],
+  };
+}
+
+/** Optionally register DreamMate progressive-discovery MCP into 1ACP's Cordis registry. */
+export function registerAcpMcp(ctx, options, entry = ACP_MCP_STDIO_ENTRY) {
+  if (typeof ctx?.inject !== 'function') return;
+  ctx.inject([ACP_MCP_SERVICE], (acpCtx) => {
+    const registry = acpCtx?.[ACP_MCP_SERVICE];
+    if (typeof registry?.register !== 'function') return;
+    acpCtx.effect(() => registry.register({
+      id: ACP_MCP_SERVER_NAME,
+      resolve: () => buildAcpMcpServer(options, entry),
+    }));
+  });
 }
 
 export async function apply(ctx, input = {}) {
@@ -73,4 +103,5 @@ export async function apply(ctx, input = {}) {
       },
     }));
   }
+  registerAcpMcp(ctx, options);
 }

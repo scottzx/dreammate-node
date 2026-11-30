@@ -23,6 +23,11 @@ test('the DSH plugin is embedded into the package root and stays unloaded until 
   assert.match(sourceEntry, /\/vendor\/dsh\/index\.js$/);
   const pluginSource = readFileSync(path.join(root, 'src/dsh.ts'), 'utf8');
   assert.doesNotMatch(pluginSource, /^import .*(vendor\/dsh|packages\/dsh-plugin)/m);
+  const embeddedStdio = readFileSync(path.join(root, 'vendor/dsh/acp-mcp-stdio.js'), 'utf8');
+  assert.match(embeddedStdio, /exposeAccessControl:\s*false/);
+  assert.match(embeddedStdio, /mcpConfig:\s*'none'/);
+  const embeddedIndex = readFileSync(path.join(root, 'vendor/dsh/index.js'), 'utf8');
+  assert.match(embeddedIndex, /oneagentsAcpMcp/);
 });
 
 test('the yima tailnet trust adapter ships via package subpath export', async () => {

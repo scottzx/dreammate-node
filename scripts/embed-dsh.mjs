@@ -4,7 +4,7 @@ import { cpSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const PLUGIN_FILES = ['index.js', 'service-process.js', 'service-worker.js', 'row-config.js'];
+const PLUGIN_FILES = ['index.js', 'service-process.js', 'service-worker.js', 'row-config.js', 'acp-mcp-stdio.js'];
 // Subpath adapters exported by @1agents/dreammate-node and referenced by
 // package subpath in cordis.patch.yml so DSH displays clean module names
 // instead of absolute file:// URLs.
