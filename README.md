@@ -79,7 +79,7 @@ flowchart LR
 | [Artifact Index](packages/artifact-index/README.md) · `@1agents/artifact-index` | PDF、PPT、Excel、Word、纯文本/Markdown、视频的检索与原始定位 | 本仓库独立包；可向 Node 发布只读服务，复用已登记的本地模型 |
 | [Session Reader / 1session](https://github.com/scottzx/session-reader) · `@1agents/session-reader` | 读取与检索多个宿主的原始落盘会话 | 可独立使用、提供 DSH 历史入口，也可作为网络中的会话读取服务，为常驻角色提供历史查询与工作追溯 |
 | [1ACP](https://github.com/scottzx/1acp) · `@1agents/acp-service` | 原生 Agent 持久会话、ACP 接入与可选 A2A 委托 | 一个公开包包含运行时、服务、CLI 与 DSH 集成；为常驻角色提供执行与派单基础，A2A 网关可向 Node 报备 |
-| [DSH 接入](packages/dsh-plugin/README.md) | 在 DeepSeek Harness 中提供能力网络工具 | 源码在 `packages/dsh-plugin`，发布时嵌进 `@1agents/dreammate-node`；不再单独发 npm |
+| [DSH 接入](packages/dsh-plugin/README.md) | 在 DeepSeek Harness 中提供能力网络工具与多 Host 设备切换 | 源码在 `packages/dsh-plugin`，发布时嵌进 `@1agents/dreammate-node`；不再单独发 npm |
 | [1agents_phone](https://github.com/scottzx/1agents_phone) | 原生移动端与设备能力项目 | 独立项目；原生能力存在与通过能力网络可调用是不同阶段，具体入网进度以该项目为准 |
 
 Skill Manager、Artifact Index 与 Node 分别安装、维护版本，通过协议协作；它们之间没有彼此的 npm 运行时依赖。DSH 接入跟 Node 是同一个 npm 包。Session Reader 与 ACP 服务是其他独立仓库，安装条件以各项目说明为准。
@@ -175,6 +175,7 @@ CRM、ERP、项目管理及其他业务系统，可以将已有接口封装为�
 | --- | --- |
 | [渐进式能力发现](docs/architecture-mcp-mesh.md) | 工具搜索、按需读取契约及架构演进 |
 | [自定义 MCP 接入](docs/custom-mcp.md) | 外部 MCP、共享范围、客户端私有身份 |
+| [本机 Streamable HTTP MCP](docs/loopback-mcp-endpoint.md) | 常驻网关 `/mcp` 零子进程直连、安全边界与客户端切换 |
 | [本地向量模型](docs/local-embeddings.md) | 模型准备、按需加载、共享与故障排查 |
 | [工具检索评估](docs/tool-search-evaluation.md) / [产物检索评估](docs/artifact-index-evaluation.md) | 已记录的测评结果与适用范围 |
 | [安全架构设计](docs/security-architecture.md) | 当前安全模型与后续设计，规划项以文档进度为准 |
@@ -261,6 +262,16 @@ dreammate-node tunnel    # 默认 http://127.0.0.1:8787，stdout 打印 https://
 ```
 
 `cloudflared` 是可选依赖，装不上时不影响其余命令。隧道不启动 MCP，也不打开网关的公网访问开关。域名不固定，进程退出即失效；客户端地址是该域名下的 `/mcp`，仍要带 Bearer token。Cloudflare 终结 TLS。`--url` 只接受回环地址。
+
+本机 Agent 也可以直接连常驻网关的 `POST /mcp`，不需要上面的 8787 进程，也不需要 token：
+
+```json
+{ "mcpServers": { "dreammate-node": { "url": "http://127.0.0.1:36908/mcp" } } }
+```
+
+该入口仅接受回环、拒绝浏览器 Origin 和 DNS rebinding，无会话且不暴露 `dreammate_access`；
+`agy` / `claude` / `codex` 的 HTTP MCP 配置与 DSH ACP 注入的打开方式见
+[本机 Streamable HTTP MCP](docs/loopback-mcp-endpoint.md)。需要私有 `@client` 来源或公网 token 管理时继续用 stdio。
 
 ### 显式安装对应 skill
 

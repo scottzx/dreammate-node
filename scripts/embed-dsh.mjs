@@ -11,8 +11,10 @@ const PLUGIN_FILES = ['index.js', 'service-process.js', 'service-worker.js', 'ro
 const SUBPATH_ADAPTERS = [
   { subpath: './yima-tailnet-trust', file: 'yima-tailnet-trust.mjs' },
   { subpath: './yima-shared-loopback', file: 'yima-shared-loopback.mjs' },
+  { subpath: './host-switcher', file: 'host-switcher.js', source: 'src/host-switcher.js' },
 ];
 const PATCH_MODULES = [...SUBPATH_ADAPTERS.map(item => item.file), 'client.js'];
+const DISPLAY_FILES = ['locale/zh.json', 'locale/en.json', 'host-switcher-icon.svg'];
 const DOC_FILES = ['cordis.patch.yml', 'README.md', 'LICENSE'];
 
 export function embedDsh(root = dirname(fileURLToPath(new URL('../package.json', import.meta.url)))) {
@@ -35,12 +37,20 @@ export function embedDsh(root = dirname(fileURLToPath(new URL('../package.json',
     assert.match(patch, new RegExp(`name: '${spec.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}'`),
       `DSH patch must load ${spec} via package subpath export`);
   }
+  assert.equal(target.exports?.['./host-switcher/locale/*.json'], './vendor/dsh/locale/*.json');
+  assert.equal(target.exports?.['./host-switcher/icon'], './vendor/dsh/host-switcher-icon.svg');
   assert.doesNotMatch(patch, /dsh-dreammate-node/);
   const destination = join(root, 'vendor/dsh');
   rmSync(destination, { recursive: true, force: true });
   mkdirSync(destination, { recursive: true });
   for (const name of PLUGIN_FILES) cpSync(join(pluginRoot, 'src', name), join(destination, name));
-  for (const name of PATCH_MODULES) cpSync(join(pluginRoot, name), join(destination, name));
+  for (const { file, source } of SUBPATH_ADAPTERS) cpSync(join(pluginRoot, source ?? file), join(destination, file));
+  cpSync(join(pluginRoot, 'client.js'), join(destination, 'client.js'));
+  for (const name of DISPLAY_FILES) {
+    const target = join(destination, name);
+    mkdirSync(dirname(target), { recursive: true });
+    cpSync(join(pluginRoot, name), target);
+  }
   for (const name of DOC_FILES) cpSync(join(pluginRoot, name), join(destination, name));
   verifyEmbedded(root);
   return destination;
@@ -49,7 +59,7 @@ export function embedDsh(root = dirname(fileURLToPath(new URL('../package.json',
 export function verifyEmbedded(root = dirname(fileURLToPath(new URL('../package.json', import.meta.url)))) {
   const target = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
   const destination = join(root, 'vendor/dsh');
-  for (const name of [...PLUGIN_FILES, ...PATCH_MODULES, ...DOC_FILES]) {
+  for (const name of [...PLUGIN_FILES, ...PATCH_MODULES, ...DISPLAY_FILES, ...DOC_FILES]) {
     readFileSync(join(destination, name));
   }
   const patch = readFileSync(join(destination, 'cordis.patch.yml'), 'utf8');

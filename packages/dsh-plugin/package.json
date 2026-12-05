@@ -6,6 +6,9 @@
   "type": "module",
   "exports": {
     ".": "./src/index.js",
+    "./host-switcher": "./src/host-switcher.js",
+    "./host-switcher/locale/*.json": "./locale/*.json",
+    "./host-switcher/icon": "./host-switcher-icon.svg",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },
@@ -13,6 +16,8 @@
     "src",
     "cordis.patch.yml",
     "client.js",
+    "locale/*.json",
+    "host-switcher-icon.svg",
     "yima-tailnet-trust.mjs",
     "yima-shared-loopback.mjs",
     "README.md",
@@ -20,7 +25,7 @@
   ],
   "scripts": {
     "test": "node --test test/*.test.mjs",
-    "prepack": "node --check src/index.js && node --check src/service-process.js && node --check src/service-worker.js && node --check src/row-config.js && node --check src/acp-mcp-stdio.js && node --check client.js && node --check yima-tailnet-trust.mjs && node --check yima-shared-loopback.mjs"
+    "prepack": "node --check src/index.js && node --check src/host-switcher.js && node --check src/service-process.js && node --check src/service-worker.js && node --check src/row-config.js && node --check src/acp-mcp-stdio.js && node --check client.js && node --check yima-tailnet-trust.mjs && node --check yima-shared-loopback.mjs"
   },
   "engines": {
     "node": ">=22.19.0"

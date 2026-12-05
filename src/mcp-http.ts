@@ -10,8 +10,10 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { createMcpServer, visibleMcpTools, type McpOptions } from './mcp.js';
 import { loadPrivateMcpSources, type PrivateMcpSources } from './mcp-client-sources.js';
+import { resolveRequestOrigin } from './request-origin.js';
 
 const MAX_BODY_BYTES = 10 * 1024 * 1024;
+export const MCP_HTTP_PATH = '/mcp';
 
 export interface McpHttpOptions extends McpOptions {
   apiKey: string;
@@ -33,6 +35,28 @@ export interface McpHttpEndpoint {
   tools: string[];
   catalogReported: boolean;
   close: () => Promise<void>;
+}
+
+/**
+ * Shared request handler. The standalone HTTP transport requires a bearer token;
+ * the daemon route instead relies on its loopback-only check (`loopbackOnly`).
+ */
+export interface McpHttpHandlerOptions {
+  /** Tool options, resolved per request when they depend on the actual bound port. */
+  mcpOptions: McpOptions | (() => McpOptions);
+  /** When set, callers must present this exact Bearer token. */
+  apiKey?: string;
+  /** Exact Host header values accepted by the SDK's DNS-rebinding guard. */
+  allowedHosts: readonly string[] | (() => readonly string[]);
+  /** Reject callers that are not direct loopback peers (no forwarded headers). */
+  loopbackOnly?: boolean;
+}
+
+export function createMcpHttpHandler(input: McpHttpHandlerOptions): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
+  const resolveOptions: () => McpOptions = typeof input.mcpOptions === 'function' ? input.mcpOptions : () => input.mcpOptions as McpOptions;
+  const resolveHosts: () => readonly string[] = typeof input.allowedHosts === 'function' ? input.allowedHosts : () => input.allowedHosts as readonly string[];
+  const { apiKey, loopbackOnly } = input;
+  return (req, res) => handle(req, res, resolveOptions(), apiKey, resolveHosts(), loopbackOnly === true);
 }
 
 function loopbackHost(host: string | undefined): string {
@@ -86,8 +110,9 @@ export async function startMcpHttpServer(options: McpHttpOptions): Promise<McpHt
   const tools = visibleMcpTools(mcpOptions).map(tool => tool.name);
 
   const allowedHosts = [`127.0.0.1:${port}`, `localhost:${port}`];
+  const mcpHandler = createMcpHttpHandler({ mcpOptions, apiKey: options.apiKey, allowedHosts });
   const server = http.createServer((req, res) => {
-    void handle(req, res, mcpOptions, options.apiKey, allowedHosts);
+    void mcpHandler(req, res);
   });
   server.requestTimeout = 150_000;
   server.headersTimeout = 10_000;
@@ -161,17 +186,23 @@ async function handle(
   req: IncomingMessage,
   res: ServerResponse,
   options: McpOptions,
-  apiKey: string,
-  allowedHosts: string[],
+  apiKey: string | undefined,
+  allowedHosts: readonly string[],
+  loopbackOnly: boolean,
 ): Promise<void> {
   try {
+    if (loopbackOnly && !resolveRequestOrigin(req).isLoopback) {
+      return jsonRpc(res, 403, 'Loopback-only MCP endpoint.');
+    }
     if (req.headers.origin) return jsonRpc(res, 403, 'Browser-originated requests are not accepted.');
-    const token = bearer(req);
-    if (!token || !sameSecret(token, apiKey)) {
-      return jsonRpc(res, 401, 'Unauthorized', { 'www-authenticate': 'Bearer' });
+    if (apiKey) {
+      const token = bearer(req);
+      if (!token || !sameSecret(token, apiKey)) {
+        return jsonRpc(res, 401, 'Unauthorized', { 'www-authenticate': 'Bearer' });
+      }
     }
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
-    if (url.pathname !== '/mcp') return jsonRpc(res, 404, 'Not found');
+    if (url.pathname !== MCP_HTTP_PATH) return jsonRpc(res, 404, 'Not found');
     if (req.method !== 'POST') {
       res.writeHead(405, { allow: 'POST', 'content-type': 'application/json', 'cache-control': 'no-store' });
       res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32000, message: 'Method not allowed.' }, id: null }));
@@ -185,7 +216,7 @@ async function handle(
       sessionIdGenerator: undefined,
       enableJsonResponse: true,
       enableDnsRebindingProtection: true,
-      allowedHosts,
+      allowedHosts: [...allowedHosts],
     });
     let closed = false;
     const finish = () => {

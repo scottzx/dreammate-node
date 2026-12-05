@@ -10,6 +10,10 @@ export function resolveServiceOptions(input) {
         serviceHost: input.serviceHost ?? '0.0.0.0',
         serviceStartupTimeoutMs: input.serviceStartupTimeoutMs ?? 15_000,
         serviceShutdownTimeoutMs: input.serviceShutdownTimeoutMs ?? 5_000,
+        // Opt-in: the daemon's loopback-only /mcp route removes one stdio bridge
+        // per ACP session. Keep stdio as the default until an operator upgrades
+        // the daemon and explicitly asks for HTTP.
+        acpMcpTransport: input.acpMcpTransport ?? process.env.DREAMMATE_ACP_MCP_TRANSPORT ?? 'stdio',
     };
     const url = new URL(result.serviceUrl);
     if (!['http:', 'https:'].includes(url.protocol))
@@ -21,6 +25,8 @@ export function resolveServiceOptions(input) {
     if (url.hostname === 'localhost') url.hostname = '127.0.0.1';
     result.serviceUrl = url.href.replace(/\/+$/, '');
     if (url.hostname === '[::1]' && input.serviceHost === undefined) result.serviceHost = '::';
+    if (!['stdio', 'http'].includes(result.acpMcpTransport))
+        throw new Error('acpMcpTransport must be stdio or http');
     if (!['auto', 'external'].includes(result.serviceMode))
         throw new Error('serviceMode must be auto or external');
     for (const value of [result.serviceStartupTimeoutMs, result.serviceShutdownTimeoutMs]) {

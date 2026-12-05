@@ -113,6 +113,22 @@ test('buildAcpMcpServer returns ACP v1 McpServerStdio without type field', () =>
   ]);
 });
 
+test('buildAcpMcpServer emits a zero-subprocess HTTP descriptor only when explicitly enabled on loopback', () => {
+  const httpSpec = plugin.buildAcpMcpServer({
+    serviceUrl: 'http://127.0.0.1:36908', acpMcpTransport: 'http',
+  });
+  assert.deepEqual(httpSpec, {
+    type: 'http', name: 'dreammate-node', url: 'http://127.0.0.1:36908/mcp', headers: [],
+  });
+
+  // A remote gateway cannot serve the loopback-only route; keep the stdio bridge.
+  const remote = plugin.buildAcpMcpServer({
+    serviceUrl: 'https://dreammate.example', acpMcpTransport: 'http',
+  });
+  assert.equal('type' in remote, false);
+  assert.deepEqual(remote.args.slice(1), ['--agent', 'https://dreammate.example']);
+});
+
 test('registers into oneagentsAcpMcp regardless of load order and cleans up on reload/dispose', async t => {
   const gateway = await endpoint(t, (req, res) => {
     if (req.url === '/health') res.end(JSON.stringify({ service: 'node-agent', status: 'ok' }));

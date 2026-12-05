@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Host switcher",
+    "description": "Keep one official DSH interface and switch the active Host from the sidebar. Sessions, messages, and execution state reload for the selected device. Configure at least two devices; switching refreshes the page once."
+  }
+}

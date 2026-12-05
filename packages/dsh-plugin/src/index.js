@@ -36,8 +36,22 @@ function normalizeResult(name, result) {
   return result;
 }
 
-/** Build ACP v1 McpServerStdio descriptor (intentionally omitting `type` for claude-agent-acp compatibility). */
+/** Build the ACP MCP descriptor. HTTP is opt-in and only valid for a loopback gateway. */
 export function buildAcpMcpServer(options, entry = ACP_MCP_STDIO_ENTRY) {
+  if (options.acpMcpTransport === 'http') {
+    const url = new URL(options.serviceUrl);
+    if (['127.0.0.1', 'localhost', '::1', '[::1]'].includes(url.hostname)) {
+      url.pathname = '/mcp';
+      url.search = '';
+      url.hash = '';
+      return {
+        type: 'http',
+        name: ACP_MCP_SERVER_NAME,
+        url: url.href,
+        headers: [],
+      };
+    }
+  }
   return {
     name: ACP_MCP_SERVER_NAME,
     command: process.execPath,

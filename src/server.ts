@@ -19,6 +19,7 @@ import { withRequestTimeout } from './request-timeout.js';
 import { McpSourceError, McpSourceManager, type McpSourceManagerOptions } from './mcp-sources.js';
 import { CatalogError } from './mcp-catalogs.js';
 import { ToolNameError } from './mcp-tool-names.js';
+import { createMcpHttpHandler, MCP_HTTP_PATH } from './mcp-http.js';
 import { registeredSkillProvider, requiresLocalMethod, SkillProviderError } from './skill-provider.js';
 import { deviceInfo, DEVICE_INFO_PROTOCOL } from './device-info.js';
 import { parseTrustedProxyIps, resolveRequestOrigin, type RequestOrigin } from './request-origin.js';
@@ -51,6 +52,13 @@ export interface AgentOptions {
   enforcePublicAccess?: boolean;
   /** 覆盖 ~/.1agents/access.json，测试用。 */
   accessStatePath?: string;
+  /** 常驻网关自带的本机 Streamable HTTP MCP 入口（不需要额外 stdio 桥接进程）。 */
+  mcpHttp?: {
+    /** 覆盖工具回连的网关地址；默认指向本进程实际监听的 127.0.0.1 端口。 */
+    agentUrl?: string;
+    /** 只暴露这些工具名；本机管理工具始终排除。 */
+    allowedTools?: readonly string[];
+  };
 }
 
 const json = (res: http.ServerResponse, status: number, body: unknown): void => {
@@ -485,7 +493,26 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
   const execute = (service: RegisteredService, payload: { method: string; capability?: string; params?: unknown }): Promise<ExecutionResult> =>
     mcpSources.owns(service.id) ? mcpSources.invoke(service.id, payload) : executeService(service, payload);
   const trustedProxies = options.trustedProxyIps ?? parseTrustedProxyIps(process.env.DREAMMATE_TRUSTED_PROXY_IPS);
-  const server = http.createServer((req, res) => {
+  let server: http.Server;
+  // Same stateless Streamable HTTP semantics as the standalone 8787 bridge, but
+  // hosted by the daemon itself: no extra `dreammate-node mcp` subprocess.
+  const mcpHttpPort = (): number => {
+    const bound = server.address();
+    return bound && typeof bound !== 'string' ? bound.port : options.port ?? NODE_AGENT_PORT;
+  };
+  const mcpHandler = createMcpHttpHandler({
+    mcpOptions: () => ({
+      agentUrl: options.mcpHttp?.agentUrl ?? `http://127.0.0.1:${mcpHttpPort()}`,
+      exposeAccessControl: false,
+      allowedTools: options.mcpHttp?.allowedTools,
+    }),
+    loopbackOnly: true,
+    allowedHosts: () => {
+      const port = mcpHttpPort();
+      return [`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`];
+    },
+  });
+  server = http.createServer((req, res) => {
     void (async () => {
       try {
         const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
@@ -497,6 +524,12 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
         // internet into the owning machine.
         const origin: RequestOrigin = resolveRequestOrigin(req, trustedProxies);
         const local = origin.isLoopback;
+        // 常驻网关自带的本机 MCP 入口。公网/LAN/Tailnet 来源一律拒绝；即使带
+        // 公网 token 也不能从这里调用工具，避免把本机管理面暴露给外部。
+        if (pathname === MCP_HTTP_PATH) {
+          if (!local || origin.forwarded) return json(res, 403, { error: 'MCP HTTP endpoint is loopback-only' });
+          return await mcpHandler(req, res);
+        }
         const presented = presentedAccessToken(req);
         // 公网 token 证明来访者是本人或已授权的人。sharing 是另一件事：
         // local 表示这个服务不向未授权的外部调用方公开，授权访问仍可见。

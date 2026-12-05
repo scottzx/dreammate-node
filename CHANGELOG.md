@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.25.0 — 2026-12-05
+
+- Add an independently loadable `dreammate-host-switcher` row inside the embedded DSH plugin. It keeps one official DSH shell and switches the active Host from the sidebar; HTTP RPC, WebSocket streams, cookies, and upstream credentials stay behind a same-origin authenticated proxy. The first version switches by one reload and supports `ws`/`wss` as well as `http`/`https`.
+- Ship the Host Switcher's locale metadata and icon through the existing `@1agents/dreammate-node` tarball; no separate npm package is introduced.
+- Add a loopback-only Streamable HTTP MCP route directly on the persistent node agent (`POST /mcp`). Local ACP sessions and editors can now reach progressive discovery without spawning one `dreammate-node mcp` stdio bridge per session. The route is stateless (no `Mcp-Session-Id`), accepts no bearer token, and shares the official MCP SDK transport with the standalone 8787 listener.
+- Harden the shared MCP HTTP handler: reject non-loopback and forwarded requests, browser `Origin` headers and rebinding `Host` values before any tool is exposed; keep `dreammate_access` hidden and never expose plaintext public-access tokens. `@client` private sources stay process-private and require the stdio bridge.
+- Make the embedded DSH plugin's ACP MCP descriptor HTTP-capable behind an explicit opt-in (`acpMcpTransport: 'http'` or `DREAMMATE_ACP_MCP_TRANSPORT=http`); remote gateways and non-HTTP agents automatically keep the stdio fallback. No global client config is changed by the upgrade.
+- Add daemon-route unit/integration tests for the handshake, `ping`, tool visibility, unknown-method `-32601`, and all security rejections; document the endpoint, client switching and restart/rollback steps.
+
 ## 0.22.3 — 2026-11-26
 
 - Remove the package `postinstall` (`node scripts/install-skills.mjs --postinstall`). pnpm 11 treats an unapproved build script as a failed install, which made every new version fail with `ERR_PNPM_IGNORED_BUILDS` until its exact `allowBuilds` key was approved — and on failure the plugin manager rolled the dependency back to the previous version. The package now has no install-time scripts, so upgrades need no `allowBuilds` entry and never trip that check. Skill guides are installed explicitly with `dreammate-node skills install` (or `npm run skills:install` from a source checkout); the old `--postinstall` flag and the `DREAMMATE_SKIP_SKILLS` opt-out are gone.

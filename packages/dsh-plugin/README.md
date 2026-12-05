@@ -170,6 +170,52 @@ New knobs (all inside `config.slim`): `slimSessionList`, `slimCommandList`,
 `commandListCacheTtlMs`, `httpCompression` (`auto` | `gzip` | `brotli` |
 `none`), `brotliQuality`, `compressAssets`, `assetCacheTtlMs`.
 
+## Host switcher (`dreammate-host-switcher`)
+
+The bundle also ships an independently loadable `dreammate-host-switcher` row.
+It keeps one official DSH shell and switches the Host behind that shell instead
+of opening a second tab or merging session indexes. The row ships disabled; a
+profile enables it and configures at least two devices:
+
+```yaml
+- id: dreammate-host-switcher
+  disabled: false
+  config:
+    cookieName: dsh_dreammate_host
+    devices:
+      - id: mac
+        label: Mac 笔记本
+        local: true
+        url: http://127.0.0.1:3466
+      - id: windows
+        label: Windows 电脑
+        url: http://<windows-host>:3088
+        tokenFile: /path/to/windows-web-login-token
+```
+
+`token`, `tokenFile`, and `cookie` are mutually exclusive upstream credentials.
+`tokenFile` is read by the Host process and is never returned to the browser.
+The local device needs no proxy credential because the normal local DSH login
+continues to serve that Host.
+
+In the Web GUI the sidebar footer gains a device selector. Selecting a device
+stores a preference cookie and refreshes the same page once. Before the DSH
+client boots, the plugin rewrites `/api`, `/sidebar`, `/git`, and `/pet` traffic
+(including `/api/remote.mux` WebSocket) to an authenticated same-origin proxy for
+the selected Host. Static shell assets stay on the local Host. The Electron
+`file://` desktop UI does not show the selector.
+
+Boundaries of this first version:
+
+- Switching is a reload, not an in-memory hot swap; this deliberately discards
+  the previous Host's transient client caches.
+- The selector prefers configured ids only; a forged preference cookie cannot
+  introduce an unconfigured upstream.
+- Control and proxy requests still pass the local DSH Connection admission.
+- Non-API binary resource URLs and native desktop IPC are not switched.
+- A2A task dispatch remains a separate capability; this row switches the DSH
+  session Host, not the A2A remote used for background jobs.
+
 ## Development
 
 ```sh

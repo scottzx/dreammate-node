@@ -5,6 +5,17 @@
         serviceMode: auto
         serviceUrl: http://127.0.0.1:36908
 
+# Independent component, shipped in the same DreamMate bundle. It keeps one
+# official DSH shell and switches the Host behind it. Disabled until a profile
+# configures at least two devices; upstream credentials never reach the browser.
+- insert:
+    - id: dreammate-host-switcher
+      name: '@1agents/dreammate-node/host-switcher'
+      disabled: true
+      config:
+        cookieName: dsh_dreammate_host
+        devices: []
+
 # Yima phone/browser entry over Tailscale Serve: trust exactly one private
 # `host:port` authority in the Connection carrier. Shipped disabled; a profile
 # patch enables it and replaces the config wholesale with its real authority:

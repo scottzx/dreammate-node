@@ -55,7 +55,7 @@ try {
     '--workspace=@1agents/artifact-index', '--pack-destination', artifacts]));
   assert.ok(!gateway.files.some(file => /^(?:dist\/)?packages\//.test(file.path)),
     'Node must not embed independent workspace implementations');
-  for (const embedded of ['vendor/dsh/index.js', 'vendor/dsh/row-config.js', 'vendor/dsh/service-worker.js', 'vendor/dsh/acp-mcp-stdio.js', 'vendor/dsh/cordis.patch.yml', 'vendor/dsh/client.js', 'vendor/dsh/yima-tailnet-trust.mjs', 'vendor/dsh/yima-shared-loopback.mjs']) {
+  for (const embedded of ['vendor/dsh/index.js', 'vendor/dsh/host-switcher.js', 'vendor/dsh/row-config.js', 'vendor/dsh/service-worker.js', 'vendor/dsh/acp-mcp-stdio.js', 'vendor/dsh/cordis.patch.yml', 'vendor/dsh/client.js', 'vendor/dsh/yima-tailnet-trust.mjs', 'vendor/dsh/yima-shared-loopback.mjs', 'vendor/dsh/locale/zh.json', 'vendor/dsh/locale/en.json', 'vendor/dsh/host-switcher-icon.svg']) {
     assert.ok(gateway.files.some(file => file.path === embedded), `Node tarball must include ${embedded}`);
   }
   assert.equal(gatewayManifest.dsh?.bundle?.patch, './vendor/dsh/cordis.patch.yml');
@@ -97,6 +97,10 @@ assert.equal(patch.includes("name: '@1agents/dreammate-node/yima-tailnet-trust'"
 assert.equal(fs.existsSync('node_modules/@1agents/dreammate-node/vendor/dsh/yima-tailnet-trust.mjs'), true);
 assert.equal(patch.includes("name: '@1agents/dreammate-node/yima-shared-loopback'"), true);
 assert.equal(fs.existsSync('node_modules/@1agents/dreammate-node/vendor/dsh/yima-shared-loopback.mjs'), true);
+assert.equal(patch.includes("name: '@1agents/dreammate-node/host-switcher'"), true);
+assert.equal(fs.existsSync('node_modules/@1agents/dreammate-node/vendor/dsh/host-switcher.js'), true);
+assert.equal(fs.existsSync('node_modules/@1agents/dreammate-node/vendor/dsh/locale/zh.json'), true);
+assert.equal(fs.existsSync('node_modules/@1agents/dreammate-node/vendor/dsh/host-switcher-icon.svg'), true);
 assert.equal(fs.existsSync('node_modules/@1agents/dreammate-node/vendor/dsh/client.js'), true);
 assert.equal(fs.existsSync('node_modules/@1agents/dreammate-node/vendor/dsh/acp-mcp-stdio.js'), true);
 const embeddedDsh = await import('./node_modules/@1agents/dreammate-node/vendor/dsh/index.js');
@@ -112,6 +116,9 @@ const trustSubpath = await import('@1agents/dreammate-node/yima-tailnet-trust');
 assert.equal(trustSubpath.name, 'yima-tailnet-trust');
 const loopbackSubpath = await import('@1agents/dreammate-node/yima-shared-loopback');
 assert.equal(loopbackSubpath.name, 'yima-shared-loopback');
+const hostSwitcherSubpath = await import('@1agents/dreammate-node/host-switcher');
+assert.equal(hostSwitcherSubpath.name, 'dreammate-host-switcher');
+assert.equal(typeof hostSwitcherSubpath.apply, 'function');
 assert.equal(gateway.name, 'dreammate-node');
 assert.deepEqual(gateway.inject, ['tools']);
 assert.equal(typeof gateway.apply, 'function');

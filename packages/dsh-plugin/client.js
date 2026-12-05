@@ -48,6 +48,7 @@ window.__ModuleLoader__.load({
     const PACKAGE = '@1agents/dreammate-node';
     const SERVICE = 'dreammateRowConfig';
     const NS = 'dreammate-row-config';
+    const HOST_SWITCHER_NS = 'dreammate-host-switcher';
 
     const codec = (label, parse) => ({
       mode: 'strict',
@@ -120,6 +121,9 @@ window.__ModuleLoader__.load({
       'loopback.heartbeatHint': '默认 15000ms（30 秒超时），防止 3 Mbps 弱网下大帧触发断线重连。',
       'loopback.level': 'Deflate 压缩级别（1–9）',
       'loopback.levelHint': '默认 6，比 DSH 原生 level 1 再省约 25%–40% 流量。',
+      'hostSwitcher.label': '当前设备',
+      'hostSwitcher.switching': '正在切换…',
+      'hostSwitcher.failed': '切换失败',
     };
 
     const en = {
@@ -158,6 +162,9 @@ window.__ModuleLoader__.load({
       'loopback.heartbeatHint': 'Default 15000ms (30s timeout) to prevent disconnect loops on slow relay links.',
       'loopback.level': 'Deflate level (1–9)',
       'loopback.levelHint': 'Default 6 for stronger compression than DSH default level 1.',
+      'hostSwitcher.label': 'Current device',
+      'hostSwitcher.switching': 'Switching…',
+      'hostSwitcher.failed': 'Switch failed',
     };
 
     function useRowConfig(api, rowId, toDraft) {
@@ -506,10 +513,89 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function HostSwitcherFooter(props) {
+      const { t } = props;
+      const [devices, setDevices] = useState([]);
+      const [active, setActive] = useState('');
+      const [busy, setBusy] = useState(false);
+      const [error, setError] = useState('');
+
+      useEffect(() => {
+        let disposed = false;
+        fetch('/__dreammate/hosts', { credentials: 'same-origin' })
+          .then((response) => response.ok ? response.json() : Promise.reject(new Error(`HTTP ${response.status}`)))
+          .then((body) => {
+            if (disposed) return;
+            setDevices(Array.isArray(body.devices) ? body.devices : []);
+            setActive(body.activeDeviceId ?? '');
+          })
+          .catch(() => { if (!disposed) setError(t('hostSwitcher.failed')); });
+        return () => { disposed = true; };
+      }, [t]);
+
+      if (devices.length < 2) return null;
+      const style = {
+        display: 'flex', alignItems: 'center', gap: 6, padding: '2px 4px',
+        color: 'var(--dsw-alias-label-secondary)', fontSize: 12,
+      };
+      const selectStyle = {
+        maxWidth: 150, height: 28, padding: '0 6px', borderRadius: 6,
+        border: '1px solid var(--dsw-alias-border-l2)',
+        background: 'var(--dsw-alias-bg-layer-1, transparent)',
+        color: 'var(--dsw-alias-label-primary)', font: 'inherit',
+      };
+      return h('div', { style, title: error || undefined },
+        h('span', null, t('hostSwitcher.label')),
+        h('select', {
+          'aria-label': t('hostSwitcher.label'),
+          style: selectStyle,
+          value: active,
+          disabled: busy,
+          onChange: (event) => {
+            const next = event.target.value;
+            if (!next || next === active) return;
+            setBusy(true);
+            setError('');
+            fetch(`/__dreammate/hosts/${encodeURIComponent(next)}/activate`, {
+              method: 'POST',
+              credentials: 'same-origin',
+            }).then((response) => {
+              if (!response.ok) throw new Error(`HTTP ${response.status}`);
+              window.location.reload();
+            }).catch(() => {
+              setBusy(false);
+              setError(t('hostSwitcher.failed'));
+            });
+          },
+        },
+          devices.map((device) => h('option', { key: device.id, value: device.id }, device.label)),
+        ),
+        busy ? h('span', null, t('hostSwitcher.switching')) : null,
+      );
+    }
+
     const inject = ['slots', 'locale', 'remote'];
 
     async function apply(ctx) {
-      const release = await ctx.remote.$mount(contribution);
+      ctx.effect(() => ctx.locale.register(HOST_SWITCHER_NS, { zh, en }));
+      if (window.location.protocol === 'http:' || window.location.protocol === 'https:') {
+        const t = ctx.locale.bind(HOST_SWITCHER_NS);
+        ctx.effect(() => ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({
+          name: 'sidebar.footer.action',
+          id: 'dreammate-host-switcher',
+          locale: HOST_SWITCHER_NS,
+          inject: () => ({ t }),
+        }, HostSwitcherFooter)));
+      }
+      let release;
+      try {
+        release = await ctx.remote.$mount(contribution);
+      } catch (error) {
+        // The selected Host may be an older/different DSH installation without
+        // DreamMate's row-config RPC. Host switching must still work there.
+        console.warn('[dreammate] row-config RPC unavailable on active Host', error);
+        return;
+      }
       ctx.effect(() => release);
       await ctx.plugin({
         name: `${PACKAGE}/row-config-ui`,

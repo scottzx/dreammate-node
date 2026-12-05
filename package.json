@@ -1,6 +1,6 @@
 {
   "name": "@1agents/dreammate-node",
-  "version": "0.24.0",
+  "version": "0.25.0",
   "description": "DreamMate Network 的设备网关与一次性 CLI：服务发现、调用与可导入的设备地址簿。",
   "keywords": [
     "dreammate",
@@ -30,6 +30,9 @@
     },
     "./yima-tailnet-trust": "./vendor/dsh/yima-tailnet-trust.mjs",
     "./yima-shared-loopback": "./vendor/dsh/yima-shared-loopback.mjs",
+    "./host-switcher": "./vendor/dsh/host-switcher.js",
+    "./host-switcher/locale/*.json": "./vendor/dsh/locale/*.json",
+    "./host-switcher/icon": "./vendor/dsh/host-switcher-icon.svg",
     "./package.json": "./package.json",
     "./cordis.patch.yml": "./vendor/dsh/cordis.patch.yml"
   },
