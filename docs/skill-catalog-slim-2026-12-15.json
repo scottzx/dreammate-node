@@ -1,0 +1,466 @@
+{
+  "generated_at": "2026-12-15T15:20:00+08:00",
+  "goal": "把 DSH 全局 skill-catalog 从 62 条 / 20,154 字符压到核心集，其他迁到 /Users/Shared/dreammate-skills 由 skill-manager 检索",
+  "before": {
+    "entries": 62,
+    "text_chars": 20154,
+    "description_chars": 17977,
+    "names": [
+      "1session",
+      "acp-service",
+      "add-data-source",
+      "agently-mail",
+      "alipay-authenticate-wallet",
+      "alipay-payment-skill",
+      "artifact-template-ai-value-report",
+      "browser-skill",
+      "business-positioning",
+      "circular-screen-ui-design",
+      "commercial-stock-finder",
+      "dogfood",
+      "douyin-video-download",
+      "dreammate-node",
+      "dsh-doc",
+      "dsh-marketplace-publish",
+      "dsh-plugin-development",
+      "dsh-upgrade-plugin",
+      "fde-resume",
+      "game-studio",
+      "gimi-illustration",
+      "guizang-social-card-skill",
+      "ios-agenda",
+      "ios-tailscale-install-test",
+      "lark-base",
+      "lark-doc",
+      "lark-drive",
+      "lark-im",
+      "lark-shared",
+      "lifetrace",
+      "llm-session-cache-optimization",
+      "mac-podcast-digest",
+      "mobile-xhs-publisher",
+      "ms-studio-deploy",
+      "office",
+      "official-plugins",
+      "openmotion-director",
+      "openmotion-media",
+      "openmotion-production",
+      "openmotion-recreate",
+      "openmotion-template-to-video",
+      "openmotion-video-to-template",
+      "oralcut-batch-editing",
+      "personalized-pages",
+      "rea-ghidra",
+      "redskillhub-upload",
+      "research-report-writer",
+      "resident-agent",
+      "resume-job-fit-analysis",
+      "skill-creator",
+      "skyvendor-trace-jsonl",
+      "socratic-writing",
+      "staged-a2a-workflow",
+      "tailored-resume-generator",
+      "transcribe",
+      "wechat-chatlog",
+      "wechat-chatlog-pipeline",
+      "wechat-series-editor",
+      "xhs-cover-card",
+      "xhs-imagen",
+      "xhs-tech-card",
+      "yuanbao"
+    ]
+  },
+  "keep": {
+    "names": [
+      "1session",
+      "acp-service",
+      "dreammate-node",
+      "dsh-doc",
+      "dsh-plugin-development",
+      "dsh-upgrade-plugin",
+      "official-plugins",
+      "skill-creator",
+      "dsh-marketplace-publish",
+      "staged-a2a-workflow",
+      "resident-agent"
+    ],
+    "reasons": {
+      "1session": "跨会话的会话阅读（用户明确点名）",
+      "acp-service": "跨智能体会话管理 / 会话通信管理（用户明确点名）",
+      "dreammate-node": "跨节点 MCP / 技能搜索管理（用户明确点名）",
+      "dsh-doc": "DSH 自身文档，DSH 相关问题入口",
+      "dsh-plugin-development": "DSH 插件开发基础",
+      "dsh-upgrade-plugin": "DSH 升级后插件兼容排查",
+      "official-plugins": "DSH 官方插件能力指引",
+      "skill-creator": "创建/修改技能",
+      "dsh-marketplace-publish": "DSH 插件市场发布",
+      "staged-a2a-workflow": "多阶段 A2A 流程（我方底层流程）",
+      "resident-agent": "常驻角色/能力服务（我方底层能力）"
+    },
+    "count": 11
+  },
+  "keep_root_entries": [
+    {
+      "root": "/Users/scott/.dsh/skills",
+      "name": "1session"
+    },
+    {
+      "root": "/Users/scott/.dsh/skills",
+      "name": "acp-service"
+    },
+    {
+      "root": "/Users/scott/.dsh/skills",
+      "name": "dsh-plugin-development"
+    },
+    {
+      "root": "/Users/scott/.dsh/skills",
+      "name": "resident-agent"
+    },
+    {
+      "root": "/Users/scott/.dsh/skills",
+      "name": "staged-a2a-workflow"
+    },
+    {
+      "root": "/Users/scott/.agents/skills",
+      "name": "acp-service"
+    },
+    {
+      "root": "/Users/scott/.agents/skills",
+      "name": "dreammate-node"
+    },
+    {
+      "root": "/Users/scott/.agents/skills",
+      "name": "dsh-marketplace-publish"
+    },
+    {
+      "root": "/Users/scott/.agents/skills",
+      "name": "skill-creator"
+    }
+  ],
+  "moves": [
+    {
+      "root": "/Users/scott/.dsh/skills",
+      "name": "add-data-source",
+      "link_target": "/Users/scott/.config/magpie/library/skills/add-data-source"
+    },
+    {
+      "root": "/Users/scott/.dsh/skills",
+      "name": "agently-mail",
+      "link_target": "/Users/scott/.agents/skills/agently-mail"
+    },
+    {
+      "root": "/Users/scott/.dsh/skills",
+      "name": "alipay-authenticate-wallet",
+      "link_target": "/Users/scott/.config/magpie/library/skills/alipay-authenticate-wallet"
+    },
+    {
+      "root": "/Users/scott/.dsh/skills",
+      "name": "alipay-payment-skill",
+      "link_target": "/Users/scott/.config/magpie/library/skills/alipay-payment-skill"
+    },
+    {
+      "root": "/Users/scott/.dsh/skills",
+      "name": "artifact-template-ai-value-report",
+      "link_target": "/Users/scott/.config/magpie/library/skills/artifact-template-ai-value-report"
+    },
+    {
+      "root": "/Users/scott/.dsh/skills",
+      "name": "circular-screen-ui-design",
+      "link_target": "/Users/scott/.config/magpie/library/skills/circular-screen-ui-design"
+    },
+    {
+      "root": "/Users/scott/.dsh/skills",
+      "name": "commercial-stock-finder",
+      "link_target": "/Users/scott/.config/magpie/library/skills/commercial-stock-finder"
+    },
+    {
+      "root": "/Users/scott/.dsh/skills",
+      "name": "dogfood",
+      "link_target": "/Users/scott/.config/magpie/library/skills/dogfood"
+    },
+    {
+      "root": "/Users/scott/.dsh/skills",
+      "name": "fde-resume",
+      "link_target": "/Users/scott/.config/magpie/library/skills/fde-resume"
+    },
+    {
+      "root": "/Users/scott/.dsh/skills",
+      "name": "game-studio",
+      "link_target": "/Users/scott/.config/magpie/library/skills/game-studio"
+    },
+    {
+      "root": "/Users/scott/.dsh/skills",
+      "name": "gimi-illustration",
+      "link_target": "/Users/scott/.config/magpie/library/skills/gimi-illustration"
+    },
+    {
+      "root": "/Users/scott/.dsh/skills",
+      "name": "guizang-social-card-skill",
+      "link_target": "/Users/scott/.config/magpie/library/skills/guizang-social-card-skill"
+    },
+    {
+      "root": "/Users/scott/.dsh/skills",
+      "name": "ios-agenda",
+      "link_target": "/Users/scott/.config/magpie/library/skills/ios-agenda"
+    },
+    {
+      "root": "/Users/scott/.dsh/skills",
+      "name": "ios-tailscale-install-test",
+      "link_target": "/Users/scott/.config/magpie/library/skills/ios-tailscale-install-test"
+    },
+    {
+      "root": "/Users/scott/.dsh/skills",
+      "name": "lifetrace",
+      "link_target": "/Users/scott/.config/magpie/library/skills/lifetrace"
+    },
+    {
+      "root": "/Users/scott/.dsh/skills",
+      "name": "llm-session-cache-optimization",
+      "link_target": "/Users/scott/.config/magpie/library/skills/llm-session-cache-optimization"
+    },
+    {
+      "root": "/Users/scott/.dsh/skills",
+      "name": "mac-podcast-digest",
+      "link_target": "/Users/scott/.config/magpie/library/skills/mac-podcast-digest"
+    },
+    {
+      "root": "/Users/scott/.dsh/skills",
+      "name": "mobile-xhs-publisher",
+      "link_target": "/Users/scott/.config/magpie/library/skills/mobile-xhs-publisher"
+    },
+    {
+      "root": "/Users/scott/.dsh/skills",
+      "name": "oralcut-batch-editing",
+      "link_target": "/Users/scott/.config/magpie/library/skills/oralcut-batch-editing"
+    },
+    {
+      "root": "/Users/scott/.dsh/skills",
+      "name": "redskillhub-upload",
+      "link_target": "/Users/scott/.config/magpie/library/skills/redskillhub-upload"
+    },
+    {
+      "root": "/Users/scott/.dsh/skills",
+      "name": "skyvendor-trace-jsonl",
+      "link_target": "/Users/scott/.config/magpie/library/skills/skyvendor-trace-jsonl"
+    },
+    {
+      "root": "/Users/scott/.dsh/skills",
+      "name": "socratic-writing",
+      "link_target": "/Users/scott/.config/magpie/library/skills/socratic-writing"
+    },
+    {
+      "root": "/Users/scott/.dsh/skills",
+      "name": "tailored-resume-generator",
+      "link_target": "/Users/scott/.config/magpie/library/skills/tailored-resume-generator"
+    },
+    {
+      "root": "/Users/scott/.dsh/skills",
+      "name": "transcribe",
+      "link_target": "/Users/scott/.config/magpie/library/skills/transcribe"
+    },
+    {
+      "root": "/Users/scott/.dsh/skills",
+      "name": "wechat-chatlog",
+      "link_target": "/Users/scott/.config/magpie/library/skills/wechat-chatlog"
+    },
+    {
+      "root": "/Users/scott/.dsh/skills",
+      "name": "wechat-chatlog-pipeline",
+      "link_target": "/Users/scott/.config/magpie/library/skills/wechat-chatlog-pipeline"
+    },
+    {
+      "root": "/Users/scott/.dsh/skills",
+      "name": "wechat-series-editor",
+      "link_target": "/Users/scott/.config/magpie/library/skills/wechat-series-editor"
+    },
+    {
+      "root": "/Users/scott/.dsh/skills",
+      "name": "xhs-cover-card",
+      "link_target": "/Users/scott/.config/magpie/library/skills/xhs-cover-card"
+    },
+    {
+      "root": "/Users/scott/.dsh/skills",
+      "name": "xhs-imagen",
+      "link_target": "/Users/scott/.config/magpie/library/skills/xhs-imagen"
+    },
+    {
+      "root": "/Users/scott/.dsh/skills",
+      "name": "xhs-tech-card",
+      "link_target": "/Users/scott/.config/magpie/library/skills/xhs-tech-card"
+    },
+    {
+      "root": "/Users/scott/.dsh/skills",
+      "name": "yuanbao",
+      "link_target": "/Users/scott/.config/magpie/library/skills/yuanbao"
+    },
+    {
+      "root": "/Users/scott/.agents/skills",
+      "name": "agently-mail",
+      "link_target": "/Users/scott/.1agents/skill-manager/shared/agently-mail"
+    },
+    {
+      "root": "/Users/scott/.agents/skills",
+      "name": "browser-skill",
+      "link_target": "/Users/scott/.config/magpie/library/skills/browser-skill"
+    },
+    {
+      "root": "/Users/scott/.agents/skills",
+      "name": "business-positioning",
+      "link_target": "/Users/scott/.config/magpie/library/skills/business-positioning"
+    },
+    {
+      "root": "/Users/scott/.agents/skills",
+      "name": "douyin-video-download",
+      "link_target": "/Users/scott/.config/magpie/library/skills/douyin-video-download"
+    },
+    {
+      "root": "/Users/scott/.agents/skills",
+      "name": "lark-base",
+      "link_target": "/Users/scott/.config/magpie/library/skills/lark-base"
+    },
+    {
+      "root": "/Users/scott/.agents/skills",
+      "name": "lark-doc",
+      "link_target": "/Users/scott/.config/magpie/library/skills/lark-doc"
+    },
+    {
+      "root": "/Users/scott/.agents/skills",
+      "name": "lark-drive",
+      "link_target": "/Users/scott/.config/magpie/library/skills/lark-drive"
+    },
+    {
+      "root": "/Users/scott/.agents/skills",
+      "name": "lark-im",
+      "link_target": "/Users/scott/.config/magpie/library/skills/lark-im"
+    },
+    {
+      "root": "/Users/scott/.agents/skills",
+      "name": "lark-shared",
+      "link_target": "/Users/scott/.config/magpie/library/skills/lark-shared"
+    },
+    {
+      "root": "/Users/scott/.agents/skills",
+      "name": "openmotion-director",
+      "link_target": "/Users/scott/.config/magpie/library/skills/openmotion-director"
+    },
+    {
+      "root": "/Users/scott/.agents/skills",
+      "name": "openmotion-media",
+      "link_target": "/Users/scott/.config/magpie/library/skills/openmotion-media"
+    },
+    {
+      "root": "/Users/scott/.agents/skills",
+      "name": "openmotion-production",
+      "link_target": "/Users/scott/.config/magpie/library/skills/openmotion-production"
+    },
+    {
+      "root": "/Users/scott/.agents/skills",
+      "name": "openmotion-recreate",
+      "link_target": "/Users/scott/.config/magpie/library/skills/openmotion-recreate"
+    },
+    {
+      "root": "/Users/scott/.agents/skills",
+      "name": "openmotion-template-to-video",
+      "link_target": "/Users/scott/.config/magpie/library/skills/openmotion-template-to-video"
+    },
+    {
+      "root": "/Users/scott/.agents/skills",
+      "name": "openmotion-video-to-template",
+      "link_target": "/Users/scott/.config/magpie/library/skills/openmotion-video-to-template"
+    },
+    {
+      "root": "/Users/scott/.agents/skills",
+      "name": "rea-ghidra",
+      "link_target": "/Users/scott/.config/magpie/library/skills/rea-ghidra"
+    },
+    {
+      "root": "/Users/scott/.agents/skills",
+      "name": "research-report-writer",
+      "link_target": "/Users/scott/.config/magpie/library/skills/research-report-writer"
+    },
+    {
+      "root": "/Users/scott/.agents/skills",
+      "name": "resume-job-fit-analysis",
+      "link_target": "/Users/scott/.config/magpie/library/skills/resume-job-fit-analysis"
+    }
+  ],
+  "moves_unique_names": 48,
+  "post_root_trim_names": [
+    "1session",
+    "acp-service",
+    "dreammate-node",
+    "dsh-doc",
+    "dsh-marketplace-publish",
+    "dsh-plugin-development",
+    "dsh-upgrade-plugin",
+    "ms-studio-deploy",
+    "office",
+    "official-plugins",
+    "personalized-pages",
+    "resident-agent",
+    "skill-creator",
+    "staged-a2a-workflow"
+  ],
+  "post_root_trim_expected": {
+    "entries": 14,
+    "text_chars": 5484,
+    "description_chars": 4498
+  },
+  "shared_library_path": "/Users/Shared/dreammate-skills",
+  "extra_nonroot_left": [
+    "ms-studio-deploy",
+    "office",
+    "personalized-pages"
+  ],
+  "post_actual": {
+    "seq": 1210,
+    "entries": 14,
+    "text_chars": 5347,
+    "description_chars": 4498,
+    "names": [
+      "1session",
+      "acp-service",
+      "dreammate-node",
+      "dsh-doc",
+      "dsh-marketplace-publish",
+      "dsh-plugin-development",
+      "dsh-upgrade-plugin",
+      "ms-studio-deploy",
+      "office",
+      "official-plugins",
+      "personalized-pages",
+      "resident-agent",
+      "skill-creator",
+      "staged-a2a-workflow"
+    ]
+  },
+  "numbers": {
+    "entries_before": 62,
+    "entries_after": 14,
+    "text_chars_before": 20154,
+    "text_chars_after": 5347,
+    "text_chars_saved": 14807,
+    "reduction_pct": 73.5
+  },
+  "skill_manager": {
+    "source_id": "skills-shared-library",
+    "dir": "/Users/Shared/dreammate-skills",
+    "skill_count": 48,
+    "status": "ready",
+    "catalog_total_after": 208
+  },
+  "limit_change": {
+    "date": "2026-12-15",
+    "change": "skill-manager MAX_FILE_BYTES 8MiB -> 20MiB",
+    "files": [
+      "packages/skill-manager/src/manager.ts",
+      "packages/skill-manager/src/copy.ts",
+      "packages/skill-manager/test/skill-sources.test.ts"
+    ],
+    "installed": "/opt/homebrew/lib/node_modules/@1agents/skill-manager/dist/{manager,copy}.js",
+    "service_restarted": true,
+    "service_pid": 80959,
+    "catalog_total_after": 209,
+    "restored_file": "artifact-template-ai-value-report/assets/reference.pptx"
+  }
+}

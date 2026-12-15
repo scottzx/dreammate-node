@@ -254,7 +254,7 @@ test('unavailable and oversized packages report safe diagnostics while healthy s
   skill(path.join(dir, 'healthy'));
   skill(path.join(dir, 'large'));
   const large = fs.openSync(path.join(dir, 'large/large.bin'), 'w');
-  fs.ftruncateSync(large, 8 * 1024 * 1024 + 1);
+  fs.ftruncateSync(large, 20 * 1024 * 1024 + 1);
   fs.closeSync(large);
   const manager = new SkillSourceManager({ storagePath: false });
   await manager.add({ name: 'healthy', dir: path.join(dir, 'healthy') });

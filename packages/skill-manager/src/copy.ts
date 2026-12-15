@@ -10,7 +10,7 @@ export const SKILL_COPY_OWNER = '@1agents/skill-manager';
 
 const DEFAULT_NODE_AGENT_PORT = 36908;
 const MAX_PACKAGE_FILES = 2_000;
-const MAX_FILE_BYTES = 8 * 1024 * 1024;
+const MAX_FILE_BYTES = 20 * 1024 * 1024;
 const MAX_PACKAGE_BYTES = 32 * 1024 * 1024;
 const DEFAULT_CONCURRENCY = 4;
 
