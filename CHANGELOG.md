@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.26.0 — 2026-12-15
 
 - Make remote/mobile slimming gentler for task workflows: preserve `exit_plan_mode`, `todo_write`, goal, task, plan, and schedule tool arguments/results while still trimming bulky ordinary tool payloads. Host Switcher now applies the same preservation to live `session/observeEvent` streams.
 - Keep the tool name readable on a slimmed card. A stripped `tool/call` (and its paired `assistant/message` block) now carries a single newline instead of a literal `{}`; the card derives its text from the first line of the raw arguments, so `{}` rendered as an empty-looking row while the newline falls back to the localized tool title ("Run command", "Write file", …). The placeholder still keeps `name`, `callId`, `turn`, and `step`, never parses as JSON, and re-slimming an already stripped event is a no-op.
