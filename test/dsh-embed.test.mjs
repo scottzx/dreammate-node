@@ -51,7 +51,7 @@ test('the yima shared loopback adapter and browser row-config client ship embedd
     'the loopback row must ship disabled until a profile supplies its loopback port');
   const adapter = await import(pathToFileURL(path.join(root, 'vendor/dsh/yima-shared-loopback.mjs')).href);
   assert.equal(adapter.name, 'yima-shared-loopback');
-  assert.deepEqual(adapter.inject, ['connection', 'webServer', 'typertGateway']);
+  assert.deepEqual(adapter.inject, ['connection', 'connection.authentication', 'webServer', 'typertGateway']);
   assert.equal(typeof adapter.apply, 'function');
   const clientSource = readFileSync(path.join(root, 'vendor/dsh/client.js'), 'utf8');
   assert.match(clientSource, /plugins\.row\.config/);

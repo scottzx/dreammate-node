@@ -55,7 +55,7 @@ try {
     '--workspace=@1agents/artifact-index', '--pack-destination', artifacts]));
   assert.ok(!gateway.files.some(file => /^(?:dist\/)?packages\//.test(file.path)),
     'Node must not embed independent workspace implementations');
-  for (const embedded of ['vendor/dsh/index.js', 'vendor/dsh/host-switcher.js', 'vendor/dsh/row-config.js', 'vendor/dsh/service-worker.js', 'vendor/dsh/acp-mcp-stdio.js', 'vendor/dsh/cordis.patch.yml', 'vendor/dsh/client.js', 'vendor/dsh/yima-tailnet-trust.mjs', 'vendor/dsh/yima-shared-loopback.mjs', 'vendor/dsh/locale/zh.json', 'vendor/dsh/locale/en.json', 'vendor/dsh/host-switcher-icon.svg']) {
+  for (const embedded of ['vendor/dsh/index.js', 'vendor/dsh/src/host-switcher.js', 'vendor/dsh/row-config.js', 'vendor/dsh/service-worker.js', 'vendor/dsh/acp-mcp-stdio.js', 'vendor/dsh/cordis.patch.yml', 'vendor/dsh/client.js', 'vendor/dsh/yima-tailnet-trust.mjs', 'vendor/dsh/yima-shared-loopback.mjs', 'vendor/dsh/locale/zh.json', 'vendor/dsh/locale/en.json', 'vendor/dsh/host-switcher-icon.svg']) {
     assert.ok(gateway.files.some(file => file.path === embedded), `Node tarball must include ${embedded}`);
   }
   assert.equal(gatewayManifest.dsh?.bundle?.patch, './vendor/dsh/cordis.patch.yml');
@@ -98,7 +98,7 @@ assert.equal(fs.existsSync('node_modules/@1agents/dreammate-node/vendor/dsh/yima
 assert.equal(patch.includes("name: '@1agents/dreammate-node/yima-shared-loopback'"), true);
 assert.equal(fs.existsSync('node_modules/@1agents/dreammate-node/vendor/dsh/yima-shared-loopback.mjs'), true);
 assert.equal(patch.includes("name: '@1agents/dreammate-node/host-switcher'"), true);
-assert.equal(fs.existsSync('node_modules/@1agents/dreammate-node/vendor/dsh/host-switcher.js'), true);
+assert.equal(fs.existsSync('node_modules/@1agents/dreammate-node/vendor/dsh/src/host-switcher.js'), true);
 assert.equal(fs.existsSync('node_modules/@1agents/dreammate-node/vendor/dsh/locale/zh.json'), true);
 assert.equal(fs.existsSync('node_modules/@1agents/dreammate-node/vendor/dsh/host-switcher-icon.svg'), true);
 assert.equal(fs.existsSync('node_modules/@1agents/dreammate-node/vendor/dsh/client.js'), true);

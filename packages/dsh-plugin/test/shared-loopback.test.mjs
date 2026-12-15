@@ -15,6 +15,10 @@ import {
   slimSessionListResponse,
 } from '../yima-shared-loopback.mjs';
 
+// Stripped tool arguments must stay a non-JSON scalar so the UI card falls back
+// to the localized tool title instead of rendering the raw placeholder as a summary.
+const SLIM_ARGS_PLACEHOLDER = '\n';
+
 function assertDshWireEventValid(event) {
   const allowedKeys = new Set(['type', 'seq', 'time', 'data', 'ignorable', 'surfaceOp', 'sourceEventSeqs']);
   for (const key of Object.keys(event)) {
@@ -32,13 +36,13 @@ function assertDshWireEventValid(event) {
 
 test('ships the loader contract of the standalone profile adapter', () => {
   assert.equal(name, 'yima-shared-loopback');
-  assert.deepEqual(inject, ['connection', 'webServer', 'typertGateway']);
+  assert.deepEqual(inject, ['connection', 'connection.authentication', 'webServer', 'typertGateway']);
   assert.equal(typeof apply, 'function');
 });
 
 test('refuses non-loopback hosts and invalid ports', () => {
   const ctx = {
-    connection: { trustedHosts: [] },
+    connection: { trustedHosts: [], admit: () => ({ peer: { id: 'p1' } }) },
     webServer: { protocol: 'http:', server: { emit() {} } },
     effect: (fn) => fn(),
   };
@@ -102,7 +106,7 @@ test('slimSessionEvent keeps user/assistant text blocks and trims tool payloads 
   assert.equal(slimAssistant.data.message.content[0].text, 'step by step');
   assert.equal(slimAssistant.data.message.content[1].text, 'final answer');
   assert.equal(slimAssistant.data.message.content[2].name, 'bash');
-  assert.equal(slimAssistant.data.message.content[2].arguments, '{}');
+  assert.equal(slimAssistant.data.message.content[2].arguments, SLIM_ARGS_PLACEHOLDER);
 
   const attemptEv = {
     type: 'assistant/attempt',
@@ -166,7 +170,7 @@ test('slimSessionEvent keeps user/assistant text blocks and trims tool payloads 
   const slimCall = slimSessionEvent(callEv);
   assertDshWireEventValid(slimCall);
   assert.equal(slimCall.data.name, 'bash');
-  assert.equal(slimCall.data.arguments, '{}');
+  assert.equal(slimCall.data.arguments, SLIM_ARGS_PLACEHOLDER);
 
   const resultEv = {
     type: 'tool/result',
@@ -220,6 +224,77 @@ test('slimSessionEvent keeps user/assistant text blocks and trims tool payloads 
   const slimHeader = slimSessionEvent(headerEv);
   assertDshWireEventValid(slimHeader);
   assert.equal(Object.hasOwn(slimHeader.data.header, 'tools'), false);
+});
+
+test('stripped tool arguments keep the tool name readable on the UI card', () => {
+  // The DSH card builds its text from the first line of the raw arguments. A
+  // literal '{}' parses as an empty object and the row then renders "{}" in
+  // place of the tool title, which is exactly the regression this guards.
+  const call = {
+    type: 'tool/call',
+    seq: 1,
+    time: 1000,
+    data: { turn: 1, step: 1, callId: 'c1', name: 'bash', arguments: JSON.stringify({ command: 'ls -la' }) },
+  };
+  const slim = slimSessionEvent(call);
+  assert.equal(slim.data.name, 'bash');
+  assert.equal(slim.data.arguments, SLIM_ARGS_PLACEHOLDER);
+  // A single newline splits to an empty first line, so the card falls back to
+  // the localized title instead of printing the placeholder itself.
+  assert.equal(slim.data.arguments.split('\n')[0], '');
+  // The placeholder must never parse as JSON: '{}' would.
+  assert.equal((() => { try { JSON.parse(slim.data.arguments); return true } catch { return false } })(), false);
+
+  // Re-slimming an already stripped event must be a no-op (idempotent).
+  const again = slimSessionEvent(slim);
+  assert.equal(again.data.arguments, SLIM_ARGS_PLACEHOLDER);
+
+  // The paired assistant block carries the same value, so the session format
+  // check that compares them cannot reject the pair.
+  const assistant = {
+    type: 'assistant/message',
+    seq: 2,
+    time: 1001,
+    data: {
+      turn: 1,
+      step: 1,
+      message: { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'bash', arguments: JSON.stringify({ command: 'ls -la' }) }] },
+      stream: [],
+    },
+  };
+  const slimAssistant = slimSessionEvent(assistant);
+  assert.equal(slimAssistant.data.message.content[0].arguments, slim.data.arguments);
+});
+
+test('gentle slimming preserves task, plan, todo, and goal tool content', () => {
+  const taskCall = {
+    type: 'event',
+    event: {
+      type: 'tool/call', seq: 1, time: 1,
+      data: { turn: 1, step: 1, callId: 'plan-1', name: 'exit_plan_mode', arguments: '{"plan":"1. 修复登录\\n2. 补测试"}' },
+    },
+  };
+  const taskResult = {
+    type: 'event',
+    event: {
+      type: 'tool/result', seq: 2, time: 2, surfaceOp: 'append',
+      data: { message: { role: 'tool', source: { callId: 'plan-1' }, isError: false, content: [{ type: 'text', text: '计划已确认，共 2 步' }] }, meta: { accepted: true } },
+    },
+  };
+  const bashCall = {
+    type: 'event',
+    event: { type: 'tool/call', seq: 3, time: 3, data: { turn: 1, step: 2, callId: 'bash-1', name: 'bash', arguments: '{"cmd":"' + 'x'.repeat(5000) + '"}' } },
+  };
+  const bashResult = {
+    type: 'event',
+    event: { type: 'tool/result', seq: 4, time: 4, surfaceOp: 'append', data: { message: { role: 'tool', source: { callId: 'bash-1' }, isError: false, content: [{ type: 'text', text: 'y'.repeat(5000) }] } } },
+  };
+  const frame = { type: 'snapshot', records: [taskCall, taskResult, bashCall, bashResult] };
+  const slimmed = slimFollowFrame(frame);
+  assert.equal(slimmed.records[0], taskCall);
+  assert.equal(slimmed.records[1], taskResult);
+  assert.equal(slimmed.records[2].event.data.arguments, SLIM_ARGS_PLACEHOLDER);
+  assert.deepEqual(slimmed.records[3].event.data.message.content, []);
 });
 
 test('slimFollowFrame keeps live text deltas and trims tool argument deltas', () => {
@@ -401,8 +476,8 @@ test('apply slims the list routes, serves brotli and caches the command table', 
     logger: { info() {}, warn() {} },
     connection: {
       trustedHosts: [],
-      admitConnection(req) {
-        return { peer: { id: 'p1', ctx: { effect: () => () => {} } }, release: async () => {} };
+      admit() {
+        return { peer: { id: 'p1', ctx: { effect: () => () => {} } } };
       },
     },
     webServer: { protocol: 'http:', server: upstreamServer },
@@ -487,11 +562,10 @@ test('apply slims /api/remote.mux WS and /api/session/page HTTP, and respects sl
     logger: { info() {}, warn() {} },
     connection: {
       trustedHosts: [],
-      admitConnection(req) {
+      admit(req) {
         if (req.headers['x-reject']) return { rejection: 401 };
         return {
           peer: { id: 'p1', ctx: { effect: () => () => {} } },
-          release: async () => {},
         };
       },
     },
@@ -536,7 +610,7 @@ test('apply slims /api/remote.mux WS and /api/session/page HTTP, and respects sl
       body: '{}',
     });
     const pageJson = await pageRes.json();
-    assert.equal(pageJson.result.value.records[0].event.data.arguments, '{}');
+    assert.equal(pageJson.result.value.records[0].event.data.arguments, SLIM_ARGS_PLACEHOLDER);
     assert.deepEqual(pageJson.result.value.records[1].event.data.message.content, []);
 
     const ws = new WebSocket(`ws://127.0.0.1:${port}/api/remote.mux`, { perMessageDeflate: true });
@@ -574,7 +648,7 @@ test('apply slims /api/remote.mux WS and /api/session/page HTTP, and respects sl
     const snap = frames[0].value;
     assert.equal(snap.records[0].event.data.content[0].text, 'hello');
     assert.equal(snap.records[1].event.data.name, 'read_file');
-    assert.equal(snap.records[1].event.data.arguments, '{}');
+    assert.equal(snap.records[1].event.data.arguments, SLIM_ARGS_PLACEHOLDER);
     assert.deepEqual(snap.records[2].event.data.message.content, []);
     assert.equal(Object.hasOwn(snap.records[2].event.data, 'meta'), false);
   } finally {
@@ -659,10 +733,7 @@ test('loopback cache isolates encodings, enforces admit auth, bumps upstream kee
       trustedHosts: [],
       admit(req) {
         if (req.headers.cookie !== 'dsh-auth=ok') return { rejection: 401 };
-        return { peer: { id: 'p1' } };
-      },
-      admitConnection() {
-        return { peer: { id: 'p1', ctx: { effect: () => () => {} } }, release: async () => {} };
+        return { peer: { id: 'p1', ctx: { effect: () => () => {} } } };
       },
     },
     webServer: { protocol: 'http:', server: upstreamServer },
@@ -757,7 +828,7 @@ test('formats IPv6 loopback authority with brackets in trustedHosts', async (t) 
 
   const ctx = {
     logger: { info() {}, warn() {} },
-    connection: { trustedHosts: [] },
+    connection: { trustedHosts: [], admit: () => ({ peer: { id: 'p1' } }) },
     webServer: { protocol: 'http:', server: upstreamServer },
     typertGateway: {},
     effect: (fn) => fn(),

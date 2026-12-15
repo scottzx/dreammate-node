@@ -11,7 +11,7 @@ const PLUGIN_FILES = ['index.js', 'service-process.js', 'service-worker.js', 'ro
 const SUBPATH_ADAPTERS = [
   { subpath: './yima-tailnet-trust', file: 'yima-tailnet-trust.mjs' },
   { subpath: './yima-shared-loopback', file: 'yima-shared-loopback.mjs' },
-  { subpath: './host-switcher', file: 'host-switcher.js', source: 'src/host-switcher.js' },
+  { subpath: './host-switcher', file: 'src/host-switcher.js', source: 'src/host-switcher.js' },
 ];
 const PATCH_MODULES = [...SUBPATH_ADAPTERS.map(item => item.file), 'client.js'];
 const DISPLAY_FILES = ['locale/zh.json', 'locale/en.json', 'host-switcher-icon.svg'];
@@ -44,7 +44,11 @@ export function embedDsh(root = dirname(fileURLToPath(new URL('../package.json',
   rmSync(destination, { recursive: true, force: true });
   mkdirSync(destination, { recursive: true });
   for (const name of PLUGIN_FILES) cpSync(join(pluginRoot, 'src', name), join(destination, name));
-  for (const { file, source } of SUBPATH_ADAPTERS) cpSync(join(pluginRoot, source ?? file), join(destination, file));
+  for (const { file, source } of SUBPATH_ADAPTERS) {
+    const target = join(destination, file);
+    mkdirSync(dirname(target), { recursive: true });
+    cpSync(join(pluginRoot, source ?? file), target);
+  }
   cpSync(join(pluginRoot, 'client.js'), join(destination, 'client.js'));
   for (const name of DISPLAY_FILES) {
     const target = join(destination, name);

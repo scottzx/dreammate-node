@@ -13,9 +13,17 @@
 import { readFile } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
+import {
+  DEFAULT_SLIM_CONFIG,
+  isTaskToolName,
+  loadWsModule,
+  rewriteFollowOpenPayload,
+  slimFollowFrame,
+  slimSessionEvent,
+} from '../yima-shared-loopback.mjs';
 
 export const name = 'dreammate-host-switcher';
-export const inject = ['connection', 'webServer'];
+export const inject = ['connection', 'connection.authentication', 'webServer'];
 
 export const CONTROL_PATH = '/__dreammate/hosts';
 export const PROXY_PREFIX = '/__dreammate/proxy';
@@ -232,6 +240,7 @@ export function createHostSwitcher(config, {
   readTokenFile = (path) => readFile(path, 'utf8'),
   fetchImpl = globalThis.fetch,
   timeoutMs = 15_000,
+  slimConfig = DEFAULT_SLIM_CONFIG,
 } = {}) {
   const cookieCache = new Map();
 
@@ -307,39 +316,116 @@ export function createHostSwitcher(config, {
     });
   }
 
+  function proxyUpgradeRaw(request, socket, head, device, target, cookie) {
+    const headers = {};
+    for (const [key, value] of Object.entries(request.headers)) {
+      if (value === undefined || ['host', 'origin', 'referer', 'cookie', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto'].includes(key.toLowerCase())) continue;
+      headers[key] = value;
+    }
+    headers.host = target.host;
+    headers.origin = target.origin;
+    headers.cookie = cookie;
+    const upstream = requestModule(target)(target, { method: 'GET', headers }, (upstreamResponse) => {
+      socket.write(`HTTP/1.1 ${upstreamResponse.statusCode ?? 502} ${upstreamResponse.statusMessage ?? ''}\r\n`);
+      for (let i = 0; i < upstreamResponse.rawHeaders.length; i += 2) {
+        socket.write(`${upstreamResponse.rawHeaders[i]}: ${upstreamResponse.rawHeaders[i + 1]}\r\n`);
+      }
+      socket.write('\r\n');
+      upstreamResponse.pipe(socket);
+    });
+    upstream.on('upgrade', (upstreamResponse, upstreamSocket, upstreamHead) => {
+      socket.write(`HTTP/1.1 ${upstreamResponse.statusCode ?? 101} ${upstreamResponse.statusMessage ?? 'Switching Protocols'}\r\n`);
+      for (let i = 0; i < upstreamResponse.rawHeaders.length; i += 2) {
+        socket.write(`${upstreamResponse.rawHeaders[i]}: ${upstreamResponse.rawHeaders[i + 1]}\r\n`);
+      }
+      socket.write('\r\n');
+      if (upstreamHead.length) upstreamSocket.write(upstreamHead);
+      if (head.length) upstreamSocket.write(head);
+      socket.pipe(upstreamSocket).pipe(socket);
+    });
+    upstream.on('error', () => socket.destroy());
+    socket.on('error', () => upstream.destroy());
+    socket.on('close', () => upstream.destroy());
+    upstream.end();
+  }
+
+  async function proxyUpgradeSlim(request, socket, head, device, target, cookie) {
+    const wsModule = await loadWsModule();
+    if (!wsModule) return false;
+    const { WebSocket, WebSocketServer } = wsModule;
+    const server = new WebSocketServer({ noServer: true, perMessageDeflate: false });
+    const streams = new Map();
+    const pending = [];
+    let upstream;
+    let downstream;
+    const textOf = (data) => Buffer.isBuffer(data) ? data.toString('utf8') : Buffer.from(data).toString('utf8');
+
+    const forwardClient = (data) => {
+      if (!upstream || upstream.readyState !== WebSocket.OPEN) {
+        pending.push(data);
+        return;
+      }
+      let message;
+      const text = textOf(data);
+      try { message = JSON.parse(text); } catch { upstream.send(data); return; }
+      if (message?.type === 'open') {
+        streams.set(message.streamId, { endpoint: message.endpoint, preservedTaskCalls: new Set() });
+        if (message.endpoint === 'session/follow') {
+          message = { ...message, payload: rewriteFollowOpenPayload(message.payload, slimConfig) };
+        }
+      }
+      upstream.send(JSON.stringify(message));
+    };
+
+    server.handleUpgrade(request, socket, head, (ws) => {
+      downstream = ws;
+      const url = new URL(target);
+      url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+      upstream = new WebSocket(url, {
+        perMessageDeflate: false,
+        headers: { host: target.host, origin: target.origin, cookie },
+      });
+      upstream.on('open', () => {
+        while (pending.length) forwardClient(pending.shift());
+      });
+      upstream.on('message', (data) => {
+        let message;
+        const text = textOf(data);
+        try { message = JSON.parse(text); } catch { downstream.send(data); return; }
+        const stream = streams.get(message.streamId);
+        if (message?.type === 'item' && stream?.endpoint === 'session/follow') {
+          message = { ...message, value: slimFollowFrame(message.value, slimConfig) };
+        } else if (message?.type === 'item' && stream?.endpoint === 'session/observeEvent'
+            && message.value?.type === 'event' && message.value.event) {
+          const event = message.value.event;
+          if (event.type === 'tool/call' && slimConfig.preserveTaskTools && isTaskToolName(event.data?.name)) {
+            stream.preservedTaskCalls.add(String(event.data.callId));
+          }
+          const nextEvent = slimSessionEvent(event, slimConfig, stream.preservedTaskCalls);
+          message = { ...message, value: { ...message.value, event: nextEvent } };
+        }
+        downstream.send(JSON.stringify(message));
+      });
+      downstream.on('message', forwardClient);
+      downstream.on('close', () => { upstream.close(); server.close(); });
+      upstream.on('close', () => { downstream.close(); server.close(); });
+      downstream.on('error', () => upstream.terminate());
+      upstream.on('error', () => downstream.terminate());
+    });
+    return true;
+  }
+
   function proxyUpgrade(request, socket, head, device, path) {
     const target = targetUrl(device, path);
-    void authorize(device).then((cookie) => {
-      const headers = {};
-      for (const [key, value] of Object.entries(request.headers)) {
-        if (value === undefined || ['host', 'origin', 'referer', 'cookie', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto'].includes(key.toLowerCase())) continue;
-        headers[key] = value;
+    void authorize(device).then(async (cookie) => {
+      if (path === '/api/remote.mux' && slimConfig.enabled) {
+        try {
+          if (await proxyUpgradeSlim(request, socket, head, device, target, cookie)) return;
+        } catch {
+          // Fall back to transparent upgrade when the optional ws module is unavailable.
+        }
       }
-      headers.host = target.host;
-      headers.origin = target.origin;
-      headers.cookie = cookie;
-      const upstream = requestModule(target)(target, { method: 'GET', headers }, (upstreamResponse) => {
-        socket.write(`HTTP/1.1 ${upstreamResponse.statusCode ?? 502} ${upstreamResponse.statusMessage ?? ''}\r\n`);
-        for (let i = 0; i < upstreamResponse.rawHeaders.length; i += 2) {
-          socket.write(`${upstreamResponse.rawHeaders[i]}: ${upstreamResponse.rawHeaders[i + 1]}\r\n`);
-        }
-        socket.write('\r\n');
-        upstreamResponse.pipe(socket);
-      });
-      upstream.on('upgrade', (upstreamResponse, upstreamSocket, upstreamHead) => {
-        socket.write(`HTTP/1.1 ${upstreamResponse.statusCode ?? 101} ${upstreamResponse.statusMessage ?? 'Switching Protocols'}\r\n`);
-        for (let i = 0; i < upstreamResponse.rawHeaders.length; i += 2) {
-          socket.write(`${upstreamResponse.rawHeaders[i]}: ${upstreamResponse.rawHeaders[i + 1]}\r\n`);
-        }
-        socket.write('\r\n');
-        if (upstreamHead.length) upstreamSocket.write(upstreamHead);
-        if (head.length) upstreamSocket.write(head);
-        socket.pipe(upstreamSocket).pipe(socket);
-      });
-      upstream.on('error', () => socket.destroy());
-      socket.on('error', () => upstream.destroy());
-      socket.on('close', () => upstream.destroy());
-      upstream.end();
+      proxyUpgradeRaw(request, socket, head, device, target, cookie);
     }).catch(() => socket.destroy());
   }
 

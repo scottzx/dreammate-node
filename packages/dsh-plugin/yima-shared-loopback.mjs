@@ -39,7 +39,7 @@ const gzipAsync = promisify(gzip);
 const gunzipAsync = promisify(gunzip);
 
 export const name = 'yima-shared-loopback';
-export const inject = ['connection', 'webServer', 'typertGateway'];
+export const inject = ['connection', 'connection.authentication', 'webServer', 'typertGateway'];
 
 const REMOTE_STREAM_MUX_PATH = '/api/remote.mux';
 // Every proxied HTTP route: the two history paging endpoints plus the list
@@ -81,6 +81,9 @@ export const DEFAULT_SLIM_CONFIG = Object.freeze({
   minTurns: 1,
   // Strip tool call arguments so the UI displays only the tool name.
   stripToolArguments: true,
+  // Keep task/plan/todo/goal tool calls and their results intact. These carry
+  // the user-visible plan, not bulky incidental tool output.
+  preserveTaskTools: true,
   // Omit tool/result output body & meta (keep error indicator when isError=true).
   omitToolResults: true,
   // Optional short placeholder text inside tool/result content; empty string yields content=[].
@@ -162,6 +165,7 @@ export function resolveSlimConfig(raw) {
     minMessages,
     minTurns,
     stripToolArguments: input.stripToolArguments !== false,
+    preserveTaskTools: input.preserveTaskTools !== false,
     omitToolResults: input.omitToolResults !== false,
     toolResultPlaceholder: typeof input.toolResultPlaceholder === 'string'
       ? input.toolResultPlaceholder
@@ -249,6 +253,7 @@ function slimAcpToolBlock(block, config) {
   }
   const tool = block.acpTool.tool;
   if (!tool || typeof tool !== 'object' || Array.isArray(tool)) return block;
+  if (config.preserveTaskTools && isTaskToolName(tool.name)) return block;
   let changed = false;
   const nextTool = { ...tool };
   if (config.stripToolArguments && Object.hasOwn(nextTool, 'rawInput') && nextTool.rawInput !== undefined) {
@@ -279,7 +284,28 @@ function slimAcpToolBlock(block, config) {
   };
 }
 
-export function slimSessionEvent(event, config = DEFAULT_SLIM_CONFIG) {
+export function isTaskToolName(name) {
+  return typeof name === 'string' && /(?:^|_)(?:todo|plan|task|goal|schedule)(?:_|$)/i.test(name);
+}
+
+function taskCallId(event) {
+  const source = event?.data?.message?.source;
+  return source?.callId === undefined ? undefined : String(source.callId);
+}
+
+// Dropped tool arguments keep the tool NAME but must not render as a summary.
+// DSH's card derives its text from `firstLine(arguments)`; a literal '{}'
+// parses as an empty object and the row then shows "{}" instead of the tool
+// title. A single newline splits to '' at index 0, so the card falls back to
+// its localized title ("Run command") or the generic tool name.
+const STRIPPED_ARGUMENTS = '\n';
+
+/** Whether a string is already a stripped placeholder, so re-slimming stays idempotent. */
+function isStrippedArguments(value) {
+  return value === STRIPPED_ARGUMENTS || value === '{}';
+}
+
+export function slimSessionEvent(event, config = DEFAULT_SLIM_CONFIG, preservedTaskCalls) {
   if (!event || typeof event !== 'object' || typeof event.type !== 'string') return event;
   const data = event.data;
   if (!data || typeof data !== 'object' || Array.isArray(data)) return event;
@@ -310,9 +336,10 @@ export function slimSessionEvent(event, config = DEFAULT_SLIM_CONFIG) {
         let contentChanged = false;
         const nextContent = nextData.message.content.map((block) => {
           if (config.stripToolArguments && block && typeof block === 'object' && block.type === 'tool-call'
-              && typeof block.arguments === 'string' && block.arguments !== '{}') {
+              && !(config.preserveTaskTools && isTaskToolName(block.name))
+              && typeof block.arguments === 'string' && !isStrippedArguments(block.arguments)) {
             contentChanged = true;
-            return { ...block, arguments: '{}' };
+            return { ...block, arguments: STRIPPED_ARGUMENTS };
           }
           const slimAcp = slimAcpToolBlock(block, config);
           if (slimAcp !== block) {
@@ -330,13 +357,15 @@ export function slimSessionEvent(event, config = DEFAULT_SLIM_CONFIG) {
     }
 
     case 'tool/call': {
-      if (!config.stripToolArguments || typeof data.arguments !== 'string' || data.arguments === '{}') {
+      if (config.preserveTaskTools && isTaskToolName(data.name)) return event;
+      if (!config.stripToolArguments || typeof data.arguments !== 'string' || isStrippedArguments(data.arguments)) {
         return event;
       }
-      return { ...event, data: { ...data, arguments: '{}' } };
+      return { ...event, data: { ...data, arguments: STRIPPED_ARGUMENTS } };
     }
 
     case 'tool/result': {
+      if (config.preserveTaskTools && preservedTaskCalls?.has(taskCallId(event))) return event;
       if (!config.omitToolResults) return event;
       const message = data.message;
       if (!message || typeof message !== 'object' || Array.isArray(message)) return event;
@@ -366,6 +395,7 @@ export function slimSessionEvent(event, config = DEFAULT_SLIM_CONFIG) {
 
     case 'tool/ptc-dispatch-start':
     case 'tool/ptc-dispatch': {
+      if (config.preserveTaskTools && isTaskToolName(data.name)) return event;
       let changed = false;
       const nextData = { ...data };
       if (config.stripToolArguments && Object.hasOwn(nextData, 'arguments')) {
@@ -422,9 +452,12 @@ export function slimSessionEvent(event, config = DEFAULT_SLIM_CONFIG) {
   }
 }
 
-function slimRecord(record, config) {
+function slimRecord(record, config, preservedTaskCalls) {
   if (!record || typeof record !== 'object' || record.type !== 'event' || !record.event) return record;
-  const slimmed = slimSessionEvent(record.event, config);
+  if (config.preserveTaskTools && record.event.type === 'tool/call' && isTaskToolName(record.event.data?.name)) {
+    preservedTaskCalls?.add(String(record.event.data.callId));
+  }
+  const slimmed = slimSessionEvent(record.event, config, preservedTaskCalls);
   return slimmed === record.event ? record : { ...record, event: slimmed };
 }
 
@@ -435,8 +468,8 @@ function slimLiveChunk(chunk, config) {
   }
   if (chunk.type === 'block-end' && chunk.block && typeof chunk.block === 'object') {
     if (chunk.block.type === 'tool-call' && typeof chunk.block.arguments === 'string'
-        && chunk.block.arguments !== '{}') {
-      return { ...chunk, block: { ...chunk.block, arguments: '{}' } };
+        && !isStrippedArguments(chunk.block.arguments)) {
+      return { ...chunk, block: { ...chunk.block, arguments: STRIPPED_ARGUMENTS } };
     }
     const slimAcp = slimAcpToolBlock(chunk.block, config);
     if (slimAcp !== chunk.block) {
@@ -464,8 +497,9 @@ export function slimFollowFrame(frame, config = DEFAULT_SLIM_CONFIG) {
 
   if (frame.type === 'snapshot' && Array.isArray(frame.records)) {
     let changed = false;
+    const preservedTaskCalls = new Set();
     const nextRecords = frame.records.map((rec) => {
-      const next = slimRecord(rec, config);
+      const next = slimRecord(rec, config, preservedTaskCalls);
       if (next !== rec) changed = true;
       return next;
     });
@@ -543,8 +577,9 @@ export function slimRpcResponseBody(body, config = DEFAULT_SLIM_CONFIG) {
     return { body, changed: false };
   }
   let changed = false;
+  const preservedTaskCalls = new Set();
   const nextRecords = page.records.map((rec) => {
-    const next = slimRecord(rec, config);
+    const next = slimRecord(rec, config, preservedTaskCalls);
     if (next !== rec) changed = true;
     return next;
   });
@@ -853,6 +888,7 @@ class SlimRemoteMuxServer {
 
     this.connections = new Set();
     this.missedHeartbeats = new WeakMap();
+    this.preservedTaskCalls = new Set();
     this.heartbeatTimer = undefined;
 
     this.server = new WebSocketServer({
@@ -1075,7 +1111,10 @@ class SlimMuxConnection {
       return slimFollowFrame(value, this.slimConfig);
     }
     if (endpoint === 'session/observeEvent' && value && typeof value === 'object' && value.type === 'event') {
-      const nextEvent = slimSessionEvent(value.event, this.slimConfig);
+      if (value.event?.type === 'tool/call' && this.slimConfig.preserveTaskTools && isTaskToolName(value.event.data?.name)) {
+        this.preservedTaskCalls.add(String(value.event.data.callId));
+      }
+      const nextEvent = slimSessionEvent(value.event, this.slimConfig, this.preservedTaskCalls);
       return nextEvent === value.event ? value : { ...value, event: nextEvent };
     }
     return value;
@@ -1562,7 +1601,7 @@ export function apply(ctx, config = {}) {
   const carrier = ctx.webServer;
   const upstream = carrier?.server;
   if (carrier?.protocol !== 'http:' || typeof upstream?.emit !== 'function' ||
-      !Array.isArray(connection?.trustedHosts)) {
+      typeof connection?.admit !== 'function') {
     throw new Error('yima-shared-loopback: installed DSH carrier API has changed');
   }
 
@@ -1579,7 +1618,7 @@ export function apply(ctx, config = {}) {
   return ctx.effect(async () => {
     let mux = undefined;
     if (slimConfig.enabled) {
-      if (typeof connection.admitConnection === 'function'
+      if (typeof connection.admit === 'function'
           && typeof gateway?.wireStream?.open === 'function'
           && typeof gateway?.wireStream?.failure === 'function') {
         const wsMod = await loadWsModule();
@@ -1607,7 +1646,6 @@ export function apply(ctx, config = {}) {
 
     const authority = formatAuthority(host, port);
     const sockets = new Set();
-    const peerReleases = new Set();
     const responseCache = new SlimResponseCache();
 
     // Raise Node's default 5s keepAliveTimeout on the shared upstream DSH HTTP server
@@ -1678,37 +1716,20 @@ export function apply(ctx, config = {}) {
         return;
       }
 
-      const admission = connection.admitConnection(req);
+      const admission = connection.admit(req);
       if ('rejection' in admission) {
         rejectUpgrade(socket, admission.rejection);
         return;
       }
 
-      let released = false;
-      const release = () => {
-        if (released) return;
-        released = true;
-        const done = admission.release().catch((error) => {
-          ctx.logger?.warn?.('[yima-shared-loopback] peer release failed:', error);
-        });
-        peerReleases.add(done);
-        void done.then(() => { peerReleases.delete(done); });
-      };
-      const closed = () => {
-        socket.removeListener('error', release);
-        release();
-      };
-      socket.on('error', release);
-      socket.once('close', closed);
-      if (socket.destroyed) {
-        closed();
+      if (socket.destroyed || admission.peer.signal?.aborted) {
+        socket.destroy();
         return;
       }
 
       try {
         mux.handleUpgrade(req, socket, head, admission.peer);
       } catch (error) {
-        release();
         socket.destroy();
         ctx.logger?.warn?.('[yima-shared-loopback] mux upgrade failed:', error);
       }
@@ -1732,8 +1753,9 @@ export function apply(ctx, config = {}) {
       throw error;
     }
     server.on('error', (error) => ctx.logger?.warn?.(error));
-    const added = !connection.trustedHosts.includes(authority);
-    if (added) connection.trustedHosts.push(authority);
+    const trustedHosts = Array.isArray(connection.trustedHosts) ? connection.trustedHosts : undefined;
+    const added = trustedHosts !== undefined && !trustedHosts.includes(authority);
+    if (added) trustedHosts.push(authority);
     const modeLabel = mux
       ? `slim mux active (maxMessages=${slimConfig.maxMessages}, minTurns=${slimConfig.minTurns}, wsLevel=${compressionLevel}, heartbeat=${heartbeatIntervalMs}ms)`
       : 'transparent passthrough';
@@ -1745,11 +1767,10 @@ export function apply(ctx, config = {}) {
         upstream.headersTimeout = prevUpstreamHeadersTimeout;
       }
       if (added) {
-        const index = connection.trustedHosts.indexOf(authority);
-        if (index !== -1) connection.trustedHosts.splice(index, 1);
+        const index = trustedHosts.indexOf(authority);
+        if (index !== -1) trustedHosts.splice(index, 1);
       }
       if (mux) await mux.close();
-      await Promise.allSettled([...peerReleases]);
       await new Promise((resolve) => {
         server.close(resolve);
         for (const socket of sockets) socket.destroy();

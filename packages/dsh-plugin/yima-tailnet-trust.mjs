@@ -22,10 +22,18 @@ export function apply(ctx, config) {
   return ctx.effect(() => {
     const added = !connection.trustedHosts.includes(authority);
     if (added) connection.trustedHosts.push(authority);
+    const hadAllowsRemote = typeof connection.allowsRemoteAuthorities === 'boolean';
+    const prevAllowsRemote = hadAllowsRemote ? connection.allowsRemoteAuthorities : undefined;
+    if (hadAllowsRemote && !prevAllowsRemote) {
+      try { connection.allowsRemoteAuthorities = true; } catch { /* readonly */ }
+    }
     return () => {
       if (added) {
         const index = connection.trustedHosts.indexOf(authority);
         if (index !== -1) connection.trustedHosts.splice(index, 1);
+      }
+      if (hadAllowsRemote && !prevAllowsRemote) {
+        try { connection.allowsRemoteAuthorities = prevAllowsRemote; } catch { /* readonly */ }
       }
     };
   });

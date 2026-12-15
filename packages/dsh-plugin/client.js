@@ -578,15 +578,6 @@ window.__ModuleLoader__.load({
 
     async function apply(ctx) {
       ctx.effect(() => ctx.locale.register(HOST_SWITCHER_NS, { zh, en }));
-      if (window.location.protocol === 'http:' || window.location.protocol === 'https:') {
-        const t = ctx.locale.bind(HOST_SWITCHER_NS);
-        ctx.effect(() => ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({
-          name: 'sidebar.footer.action',
-          id: 'dreammate-host-switcher',
-          locale: HOST_SWITCHER_NS,
-          inject: () => ({ t }),
-        }, HostSwitcherFooter)));
-      }
       let release;
       try {
         release = await ctx.remote.$mount(contribution);
@@ -607,6 +598,14 @@ window.__ModuleLoader__.load({
             read: (input) => remote.read(input),
             save: (input) => remote.save(input),
           };
+          if (window.location.protocol === 'http:' || window.location.protocol === 'https:') {
+            uiCtx.effect(() => uiCtx.slots.inject('sidebar.footer.action', () => uiCtx.slots.register({
+              name: 'sidebar.footer.action',
+              id: 'dreammate-host-switcher',
+              locale: HOST_SWITCHER_NS,
+              inject: () => ({ t: uiCtx.locale.bind(HOST_SWITCHER_NS) }),
+            }, HostSwitcherFooter)));
+          }
           const rows = [
             ['dreammate-node', DreamMateNodePanel],
             ['yima-tailnet-trust', TailnetTrustPanel],

@@ -168,7 +168,9 @@ against the live desktop server, the plugin client bundle drops from 1600.5 KB
 New knobs (all inside `config.slim`): `slimSessionList`, `slimCommandList`,
 `dropSessionListValues`, `maxCommandDescriptionChars`, `maxCommandHintChars`,
 `commandListCacheTtlMs`, `httpCompression` (`auto` | `gzip` | `brotli` |
-`none`), `brotliQuality`, `compressAssets`, `assetCacheTtlMs`.
+`none`), `brotliQuality`, `compressAssets`, `assetCacheTtlMs`,
+`preserveTaskTools` (default `true`; keeps plan/todo/goal/task/schedule tool
+arguments and results visible on remote/mobile clients).
 
 ## Host switcher (`dreammate-host-switcher`)
 

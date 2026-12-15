@@ -23,11 +23,13 @@ test('ships the loader contract of the standalone profile adapter', () => {
 });
 
 test('trusts the exact authority and withdraws it on dispose', () => {
-  const { ctx, disposers, connection } = harness();
+  const { ctx, disposers, connection } = harness({ trustedHosts: [], allowsRemoteAuthorities: false });
   apply(ctx, { authority: 'scott-mac.tailfb4720.ts.net:3080' });
   assert.deepEqual(connection.trustedHosts, ['scott-mac.tailfb4720.ts.net:3080']);
+  assert.equal(connection.allowsRemoteAuthorities, true);
   disposers.forEach((dispose) => dispose());
   assert.deepEqual(connection.trustedHosts, []);
+  assert.equal(connection.allowsRemoteAuthorities, false);
 });
 
 test('accepts the bare Tailnet host, exactly like the standalone extension', () => {

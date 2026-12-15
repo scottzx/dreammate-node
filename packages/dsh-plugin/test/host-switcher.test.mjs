@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { createServer } from 'node:http';
 import { connect } from 'node:net';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   CONTROL_PATH,
   PROXY_PREFIX,
@@ -185,7 +185,7 @@ test('proxy exchanges a launch token, forwards HTTP, and hides upstream set-cook
 });
 
 test('proxy upgrades the Gateway WebSocket with the upstream credential', async t => {
-  const key = 'dGhlIHNhbXBsZSBub25jZQ==';
+  const key = randomBytes(16).toString('base64');
   const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
   let upgraded = false;
   const upstreamSockets = new Set();
@@ -199,6 +199,7 @@ test('proxy upgrades the Gateway WebSocket with the upstream credential', async 
     response.end();
   });
   upstream.on('upgrade', (request, socket) => {
+    socket.on('error', () => {});
     upstreamSockets.add(socket);
     socket.once('close', () => upstreamSockets.delete(socket));
     if (request.headers.cookie !== 'upstream_session=ok') {
@@ -225,6 +226,7 @@ test('proxy upgrades the Gateway WebSocket with the upstream credential', async 
   const local = createServer();
   const localSockets = new Set();
   local.on('upgrade', (request, socket, head) => {
+    socket.on('error', () => {});
     localSockets.add(socket);
     socket.once('close', () => localSockets.delete(socket));
     switcher.proxyUpgrade(request, socket, head, device, '/api/remote.mux');
@@ -255,6 +257,7 @@ test('proxy upgrades the Gateway WebSocket with the upstream credential', async 
     socket.on('error', reject);
   });
   assert.match(response, /^HTTP\/1\.1 101 Switching Protocols/);
+  await new Promise(resolve => setTimeout(resolve, 20));
   assert.match(response, new RegExp(`Sec-WebSocket-Accept: ${accept.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
   assert.equal(upgraded, true);
 });

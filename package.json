@@ -30,7 +30,7 @@
     },
     "./yima-tailnet-trust": "./vendor/dsh/yima-tailnet-trust.mjs",
     "./yima-shared-loopback": "./vendor/dsh/yima-shared-loopback.mjs",
-    "./host-switcher": "./vendor/dsh/host-switcher.js",
+    "./host-switcher": "./vendor/dsh/src/host-switcher.js",
     "./host-switcher/locale/*.json": "./vendor/dsh/locale/*.json",
     "./host-switcher/icon": "./vendor/dsh/host-switcher-icon.svg",
     "./package.json": "./package.json",
