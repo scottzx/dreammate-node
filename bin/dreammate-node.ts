@@ -38,6 +38,7 @@ const USAGE = `dreammate-node — DreamMate Network 本机 node agent
                                                            管理本机公网访问开关（仅本机回环可用）
   dreammate-node tunnel [--url http://127.0.0.1:8787]      用可选依赖 cloudflared 临时公开本机回环服务
   dreammate-node embedding install|status|config|uninstall   管理按需本地向量模型（macOS）
+  dreammate-node host <list|add|remove|local>               管理 DSH Host 切换器的设备列表（host --help）
   dreammate-node skills install [--profile auto|ish|terminal]  安装/更新对应环境的 skill
   dreammate-node skills add --name NAME --project PATH|--dir PATH  登记本机 Skill 来源
   dreammate-node skills list|remove ID|refresh [ID]          管理来源与检索索引（skills --help）
@@ -53,7 +54,7 @@ const USAGE = `dreammate-node — DreamMate Network 本机 node agent
 install 在 macOS 上装 launchd LaunchAgent、Linux 上装 systemd user unit，都不需要 sudo。`;
 
 const sourceCommand = command === 'mcp' && ['add', 'list', 'remove', 'refresh', 'share'].includes(argv[1] ?? '');
-if (!['cli', 'skills', 'embedding', 'access', 'tunnel'].includes(command) && !sourceCommand && (argv.includes('--help') || argv.includes('-h') || command === 'help')) {
+if (!['cli', 'skills', 'embedding', 'access', 'tunnel', 'host'].includes(command) && !sourceCommand && (argv.includes('--help') || argv.includes('-h') || command === 'help')) {
   console.log(USAGE);
   process.exit(0);
 }
@@ -101,6 +102,12 @@ try {
     case 'tunnel': {
       const { runTunnelCli } = await import('../src/tunnel-cli.js');
       process.exitCode = await runTunnelCli(argv.slice(1));
+      break;
+    }
+
+    case 'host': {
+      const { runHostSwitcherCli } = await import('../src/host-switcher-cli.js');
+      process.exitCode = await runHostSwitcherCli(argv.slice(1));
       break;
     }
 

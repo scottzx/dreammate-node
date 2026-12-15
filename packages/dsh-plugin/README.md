@@ -200,6 +200,23 @@ profile enables it and configures at least two devices:
 The local device needs no proxy credential because the normal local DSH login
 continues to serve that Host.
 
+The device list can also be managed without hand-editing the profile patch:
+
+```sh
+dreammate-node host list
+dreammate-node host add --id linux --label Linux --url http://100.1.2.3:3088 --token-file /path/to/token
+dreammate-node host remove linux
+dreammate-node host local mac
+```
+
+`dreammate-node host` edits the `dreammate-host-switcher` row's `devices:` block
+in `$DSH_HOME/profiles/<profile>/cordis.patch.yml` (`--profile`, default `desk`;
+`--file` for an explicit path). It only rewrites that block, so the rest of the
+patch text is preserved; DSH's config hot reload picks the change up without a
+restart. `--id`, `--url` and the mutually exclusive `--token` / `--token-file` /
+`--cookie` follow the same rules as the row config; `--label` and `--local` are
+optional.
+
 In the Web GUI the sidebar footer gains a device selector. Selecting a device
 stores a preference cookie and refreshes the same page once. Before the DSH
 client boots, the plugin rewrites `/api`, `/sidebar`, `/git`, and `/pet` traffic
