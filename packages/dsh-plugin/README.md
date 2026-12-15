@@ -207,6 +207,9 @@ dreammate-node host list
 dreammate-node host add --id linux --label Linux --url http://100.1.2.3:3088 --token-file /path/to/token
 dreammate-node host remove linux
 dreammate-node host local mac
+dreammate-node host discover          # 从 tailnet 和 dreammate node 地址簿找候选
+dreammate-node host discover --add    # 把探到 DSH 端口且尚未配置的候选直接加入
+dreammate-node host import --file devices.json   # 批量导入（数组 / {devices:[…]} / discover 输出）
 ```
 
 `dreammate-node host` edits the `dreammate-host-switcher` row's `devices:` block
@@ -216,6 +219,17 @@ patch text is preserved; DSH's config hot reload picks the change up without a
 restart. `--id`, `--url` and the mutually exclusive `--token` / `--token-file` /
 `--cookie` follow the same rules as the row config; `--label` and `--local` are
 optional.
+
+`host discover` collects candidates from two sources — the tailnet (`tailscale
+status --json` Self + peers) and the dreammate node address book (the local
+gateway's `GET /nodes`, falling back to the imported `~/.1agents/nodes.json`) —
+then probes each candidate's IPv4 on `--ports` (default `3088,3080`) for the DSH
+web 401 fingerprint. Candidates carry `dshPorts`, `suggestedUrl` and
+`configured`; `--source tailnet|nodes|all` narrows the sources. `host import`
+takes a JSON array of device objects, `{devices:[…]}`, or a `discover` output
+(`{candidates:[…]}`, using `suggestedUrl`), skipping ids that already exist
+unless `--replace` is passed. Discovered devices still need their upstream
+credential (`--token-file` on `host add`) before the switcher can use them.
 
 In the Web GUI the sidebar footer gains a device selector. Selecting a device
 stores a preference cookie and refreshes the same page once. Before the DSH

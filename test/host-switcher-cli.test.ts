@@ -7,6 +7,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   hostSwitcherPatchFile,
+  normalizeImportDevices,
   parseHostSwitcherDevices,
   writeHostSwitcherDevices,
 } from '../src/host-switcher-cli.js';
@@ -117,4 +118,39 @@ test('writeHostSwitcherDevices round-trips quoting and unicode labels', () => {
   const text = writeHostSwitcherDevices(FIXTURE, devices);
   assert.deepEqual(parseHostSwitcherDevices(text), devices);
   assert.equal(hostSwitcherPatchFile('desk').endsWith(path.join('profiles', 'desk', 'cordis.patch.yml')), true);
+});
+
+test('host import adds many devices at once, skips duplicates unless --replace', async () => {
+  await withFixture(async (home, file) => {
+    const bulk = path.join(home, 'devices.json');
+    await writeFile(bulk, JSON.stringify({
+      devices: [
+        { id: 'linux', label: 'Linux', url: 'http://100.1.2.3:3088' },
+        { id: 'mac', label: 'Mac 笔记本', url: 'http://127.0.0.1:3466', local: true },
+        { id: 'spark', label: 'Spark', url: 'http://100.115.178.96:3080' },
+      ],
+    }), 'utf8');
+    const r = await runHost(['import', '--file', bulk], home);
+    assert.equal(r.code, 0, r.stderr);
+    const out = JSON.parse(r.stdout) as { added: string[]; skipped: string[]; replaced: string[] };
+    assert.deepEqual(out.added, ['linux', 'spark']);
+    assert.deepEqual(out.skipped, ['mac']);
+    assert.deepEqual(parseHostSwitcherDevices(await readFile(file, 'utf8')).map((d) => d.id), ['mac', 'windows', 'linux', 'spark']);
+
+    const replaced = await runHost(['import', '--file', bulk, '--replace'], home);
+    assert.equal(replaced.code, 0, replaced.stderr);
+    assert.deepEqual(JSON.parse(replaced.stdout).replaced.sort(), ['linux', 'mac', 'spark']);
+  });
+});
+
+test('normalizeImportDevices accepts discover candidate output', () => {
+  const devices = normalizeImportDevices({
+    candidates: [
+      { id: 'scott-pc-wsl', label: 'scott-pc-wsl', ipv4: '100.75.225.56', dshPorts: [3088], suggestedUrl: 'http://100.75.225.56:3088', configured: false },
+      { id: 'dead', label: 'dead', ipv4: '100.0.0.1', dshPorts: [] },
+    ],
+  });
+  assert.equal(devices.length, 1);
+  assert.equal(devices[0].id, 'scott-pc-wsl');
+  assert.equal(devices[0].url, 'http://100.75.225.56:3088');
 });

@@ -10,6 +10,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { cliError } from './cli-process.js';
+import { DEFAULT_DISCOVER_PORTS, discoverHostCandidates } from './host-switcher-discovery.js';
 
 export const HOST_USAGE = `dreammate-node host — 管理 DSH Host 切换器（Host Switcher）的设备列表
 
@@ -18,9 +19,15 @@ export const HOST_USAGE = `dreammate-node host — 管理 DSH Host 切换器（H
       [--token-file PATH | --token TOKEN | --cookie COOKIE] [--local]
   remove ID                           移除一台设备
   local ID                            把该设备设为本地设备（local: true）
+  discover [--source tailnet|nodes|all] [--ports 3088,3080] [--add]
+                                      从 tailnet / dreammate node 地址簿发现候选设备，
+                                      探 DSH web 端口；--add 把未配置且探到的候选直接加入
+  import --file FILE [--replace]       批量导入设备（JSON 数组、{devices:[...]} 或 discover 输出）
+                                      同 id 已存在时默认跳过，--replace 才覆盖
 
 配置写在 DSH profile 的用户 patch 层：$DSH_HOME/profiles/<profile>/cordis.patch.yml
-的 dreammate-host-switcher 行（--profile 默认 desk；--file 可直接给文件路径）。
+的 dreammate-host-switcher 行（--profile 默认 desk；--file / --patch-file 可直接给文件路径；
+import 的 --file 是导入的 JSON 文件）。
 改完该行会被 DSH 的配置热重载，无需重启。
 --token / --token-file / --cookie 三选一：tokenFile 是 Host 进程读取的凭据文件。
 --local 说明这台就是当前 Host（url 仍要填，供启动脚本与代理拼地址）。`;
@@ -35,6 +42,11 @@ const OPTIONS = {
   local: { type: 'boolean' },
   profile: { type: 'string' },
   file: { type: 'string' },
+  'patch-file': { type: 'string' },
+  source: { type: 'string' },
+  ports: { type: 'string' },
+  add: { type: 'boolean' },
+  replace: { type: 'boolean' },
   help: { type: 'boolean', short: 'h' },
 } as const;
 
@@ -217,7 +229,8 @@ export async function runHostSwitcherCli(argv: string[]): Promise<number> {
     const { values, positionals } = args;
     if (values.help || positionals.length === 0) { console.log(HOST_USAGE); return 0; }
     const command = positionals[0];
-    const file = values.file ?? hostSwitcherPatchFile(values.profile ?? process.env.DSH_PROFILE?.trim() ?? 'desk');
+    const file = values['patch-file'] ?? (command === 'import' ? undefined : values.file)
+      ?? hostSwitcherPatchFile(values.profile ?? process.env.DSH_PROFILE?.trim() ?? 'desk');
 
     if (command === 'list') {
       if (positionals.length !== 1) throw new Error('host list 不接受位置参数');
@@ -271,9 +284,102 @@ export async function runHostSwitcherCli(argv: string[]): Promise<number> {
       return 0;
     }
 
-    throw new Error('host 子命令必须是 list、add、remove 或 local');
+    if (command === 'discover') {
+      if (positionals.length !== 1) throw new Error('host discover 不接受位置参数');
+      const sources = values.source ?? 'all';
+      if (!['tailnet', 'nodes', 'all'].includes(sources)) throw new Error('--source 必须是 tailnet、nodes 或 all');
+      const ports = (values.ports ?? DEFAULT_DISCOVER_PORTS.join(',')).split(',').map((s) => Number(s.trim()));
+      if (ports.some((p) => !Number.isInteger(p) || p < 1 || p > 65535)) throw new Error('--ports 必须是 1–65535 的逗号分隔端口');
+      const text = readFileOrDie(file);
+      const current = parseHostSwitcherDevices(text);
+      const configuredHosts = new Set<string>();
+      for (const d of current) { try { configuredHosts.add(new URL(d.url).hostname); } catch { /* ignore */ } }
+      const candidates = await discoverHostCandidates({
+        sources: sources as 'tailnet' | 'nodes' | 'all', ports, configuredHosts,
+      });
+      if (values.add !== true) {
+        console.log(JSON.stringify({ candidates }, null, 2));
+        return 0;
+      }
+      const take = candidates.filter((c) => c.dshPorts.length > 0 && !c.configured);
+      const next = [...current];
+      const added: string[] = [];
+      for (const c of take) {
+        if (next.some((d) => d.id === c.id)) continue;
+        if (!c.suggestedUrl) continue;
+        next.push(validateDevice({ id: c.id, label: c.label, url: c.suggestedUrl }));
+        added.push(c.id);
+      }
+      if (added.length > 0) writeFileSync(file, writeHostSwitcherDevices(text, next), 'utf8');
+      console.log(JSON.stringify({ ok: true, file, added, candidates }, null, 2));
+      return 0;
+    }
+
+    if (command === 'import') {
+      if (positionals.length !== 1) throw new Error('host import 不接受位置参数');
+      if (!values.file) throw new Error('host import 需要 --file FILE（- 从 stdin 读）');
+      const inputText = values.file === '-' ? await stdinText() : readFileSync(values.file, 'utf8');
+      let parsed: unknown;
+      try { parsed = JSON.parse(inputText); } catch { throw new Error('import 文件不是合法 JSON'); }
+      const incoming = normalizeImportDevices(parsed);
+      const text = readFileOrDie(file);
+      const current = parseHostSwitcherDevices(text);
+      const byId = new Map(current.map((d) => [d.id, d]));
+      const added: string[] = [];
+      const replaced: string[] = [];
+      const skipped: string[] = [];
+      for (const raw of incoming) {
+        const device = validateDevice(raw);
+        if (byId.has(device.id)) {
+          if (values.replace !== true) { skipped.push(device.id); continue; }
+          byId.set(device.id, device); replaced.push(device.id);
+        } else {
+          byId.set(device.id, device); added.push(device.id);
+        }
+      }
+      if (added.length + replaced.length > 0) writeFileSync(file, writeHostSwitcherDevices(text, [...byId.values()]), 'utf8');
+      console.log(JSON.stringify({ ok: true, file, added, replaced, skipped, devices: [...byId.values()] }, null, 2));
+      return 0;
+    }
+
+    throw new Error('host 子命令必须是 list、add、remove、local、discover 或 import');
   } catch (error) {
     cliError(error instanceof Error ? error.message : String(error), 'INVALID_ARGUMENT');
     return 2;
   }
+}
+
+async function stdinText(): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** 批量导入接受的三种形状：设备数组 / {devices:[...]} / discover 输出 {candidates:[...]}。 */
+export function normalizeImportDevices(value: unknown): HostSwitcherDevice[] {
+  let rows: unknown[];
+  if (Array.isArray(value)) rows = value;
+  else if (isRecord(value) && Array.isArray(value.devices)) rows = value.devices;
+  else if (isRecord(value) && Array.isArray(value.candidates)) {
+    rows = (value.candidates as unknown[]).map((raw) => {
+      if (!isRecord(raw)) return raw;
+      const url = typeof raw.suggestedUrl === 'string' ? raw.suggestedUrl
+        : Array.isArray(raw.dshPorts) && raw.dshPorts.length > 0 ? `http://${String(raw.ipv4)}:${String(raw.dshPorts[0])}` : undefined;
+      return { id: raw.id, label: raw.label, ...(url ? { url } : {}) };
+    }).filter((r) => isRecord(r) && typeof r.url === 'string');
+  } else throw new Error('import 输入必须是设备数组、{devices:[...]} 或 discover 输出的 {candidates:[...]}');
+  return rows.map((raw, i) => {
+    if (!isRecord(raw)) throw new Error(`import 第 ${i} 条不是对象`);
+    const dev: HostSwitcherDevice = { id: String(raw.id ?? ''), url: String(raw.url ?? '') };
+    if (typeof raw.label === 'string') dev.label = raw.label;
+    if (raw.local === true) dev.local = true;
+    if (typeof raw.token === 'string') dev.token = raw.token;
+    if (typeof raw.tokenFile === 'string') dev.tokenFile = raw.tokenFile;
+    if (typeof raw.cookie === 'string') dev.cookie = raw.cookie;
+    return dev;
+  });
 }
