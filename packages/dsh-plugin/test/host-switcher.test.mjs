@@ -46,6 +46,19 @@ test('resolves devices, defaults the first local device, and redacts credentials
   ] }), /http or https/);
 });
 
+test('carries a slim history window so a slow link does not get the full transcript', () => {
+  const base = { devices: [{ id: 'a', url: 'http://127.0.0.1:3088' }] };
+  // Default: unchanged behaviour, the proxy keeps the shipped 200-message window.
+  assert.equal(resolveHostSwitcherConfig(base).slim.maxMessages, 200);
+  // A tuned window must reach the proxy, which rewrites session/follow requests.
+  const tuned = resolveHostSwitcherConfig({ ...base, slim: { maxMessages: 40, minMessages: 15, minTurns: 1 } });
+  assert.equal(tuned.slim.maxMessages, 40);
+  assert.equal(tuned.slim.minMessages, 15);
+  assert.equal(tuned.slim.minTurns, 1);
+  // `slim: false` is the documented escape hatch and must stay available.
+  assert.equal(resolveHostSwitcherConfig({ ...base, slim: false }).slim.enabled, false);
+});
+
 test('selects only configured devices from the preference cookie', () => {
   const resolved = config();
   assert.equal(activeDeviceId({ headers: { cookie: 'dsh_dreammate_host=windows' } }, resolved), 'windows');

@@ -17,6 +17,7 @@ import {
   DEFAULT_SLIM_CONFIG,
   isTaskToolName,
   loadWsModule,
+  resolveSlimConfig,
   rewriteFollowOpenPayload,
   slimFollowFrame,
   slimSessionEvent,
@@ -99,7 +100,11 @@ export function resolveHostSwitcherConfig(raw = {}) {
   if (devices.length > 0 && !devices.some((device) => device.local)) {
     devices[0] = Object.freeze({ ...devices[0], local: true });
   }
-  return Object.freeze({ cookieName, devices: Object.freeze(devices) });
+  // A phone on a slow link should not receive the same history window as a
+  // desktop. The window is a request-time budget, so it has to be resolved here
+  // and handed to the proxy rather than trimmed after the bytes arrive.
+  const slim = resolveSlimConfig(raw.slim);
+  return Object.freeze({ cookieName, devices: Object.freeze(devices), slim });
 }
 
 export function parseCookies(header = '') {
@@ -445,7 +450,7 @@ function socketError(socket, status, reason) {
 /** DSH Host row: control API, authenticated reverse proxy, and boot injection. */
 export async function apply(ctx, rawConfig = {}) {
   const config = resolveHostSwitcherConfig(rawConfig);
-  const switcher = createHostSwitcher(config);
+  const switcher = createHostSwitcher(config, { slimConfig: config.slim });
 
   function requireAdmission(request, response) {
     const admission = ctx.connection.admit(request);
