@@ -80,6 +80,23 @@ test('maps proxy paths and classifies DSH data paths', () => {
   }
 });
 
+test('slim: false really disables trimming, not just the mux listener', () => {
+  // resolveSlimConfig(false) keeps the default budgets and still reports
+  // enabled: false, so every call site must gate on enabled — otherwise
+  // "disabled" would keep rewriting payloads with the default window.
+  const source = readFileSync(new URL('../src/host-switcher.js', import.meta.url), 'utf8');
+  const lines = source.split('\n');
+  // Each of the three trimming call sites must sit behind `slimConfig.enabled`.
+  const guarded = (marker) => {
+    const at = lines.findIndex((line) => line.includes(marker));
+    assert.notEqual(at, -1, marker);
+    return lines.slice(Math.max(0, at - 3), at + 1).some((line) => line.includes('slimConfig.enabled'));
+  };
+  assert.equal(guarded('rewriteFollowOpenPayload(message.payload, slimConfig)'), true);
+  assert.equal(guarded('slimFollowFrame(message.value, slimConfig)'), true);
+  assert.equal(guarded('slimSessionEvent(event, slimConfig'), true);
+});
+
 test('a shell-owned stream is answered with silence, never a server open frame', () => {
   // RemoteStreamServerMessage is exactly item | error | end. Any other frame makes
   // the client fail every stream and close the socket with 4002, so the proxy must

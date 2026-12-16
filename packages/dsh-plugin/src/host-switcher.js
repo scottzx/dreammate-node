@@ -398,7 +398,7 @@ export function createHostSwitcher(config, {
           return;
         }
         streams.set(message.streamId, { endpoint: message.endpoint, preservedTaskCalls: new Set() });
-        if (message.endpoint === 'session/follow') {
+        if (message.endpoint === 'session/follow' && slimConfig.enabled) {
           message = { ...message, payload: rewriteFollowOpenPayload(message.payload, slimConfig) };
         }
       }
@@ -422,7 +422,7 @@ export function createHostSwitcher(config, {
         try { message = JSON.parse(text); } catch { downstream.send(data); return; }
         const stream = streams.get(message.streamId);
         if (stream?.shellOwned) return;
-        if (message?.type === 'item' && stream?.endpoint === 'session/follow') {
+        if (message?.type === 'item' && stream?.endpoint === 'session/follow' && slimConfig.enabled) {
           message = { ...message, value: slimFollowFrame(message.value, slimConfig) };
         } else if (message?.type === 'item' && stream?.endpoint === 'session/observeEvent'
             && message.value?.type === 'event' && message.value.event) {
@@ -430,7 +430,9 @@ export function createHostSwitcher(config, {
           if (event.type === 'tool/call' && slimConfig.preserveTaskTools && isTaskToolName(event.data?.name)) {
             stream.preservedTaskCalls.add(String(event.data.callId));
           }
-          const nextEvent = slimSessionEvent(event, slimConfig, stream.preservedTaskCalls);
+          const nextEvent = slimConfig.enabled
+            ? slimSessionEvent(event, slimConfig, stream.preservedTaskCalls)
+            : event;
           message = { ...message, value: { ...message.value, event: nextEvent } };
         }
         downstream.send(JSON.stringify(message));
