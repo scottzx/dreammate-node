@@ -381,12 +381,20 @@ export function createHostSwitcher(config, {
       let message;
       const text = textOf(data);
       try { message = JSON.parse(text); } catch { upstream.send(data); return; }
+      // A shell-owned stream never reached the Host, so its cancel/end must not be
+      // forwarded either; just drop the bookkeeping.
+      if ((message?.type === 'cancel' || message?.type === 'end')
+          && streams.get(message.streamId)?.shellOwned) {
+        streams.delete(message.streamId);
+        return;
+      }
       if (message?.type === 'open') {
         if (SHELL_OWNED_STREAMS.has(message.endpoint)) {
-          // Answer locally with an empty open so the client sees a live stream
-          // that never rewrites its plugin graph.
+          // The mux protocol has no server-side `open` ack: a Host only ever sends
+          // `item` / `error` / `end`. Replying with anything else makes the client
+          // treat it as an invalid frame, fail every stream and close the socket
+          // with 4002 — so this stream simply stays open and silent.
           streams.set(message.streamId, { endpoint: message.endpoint, shellOwned: true, preservedTaskCalls: new Set() });
-          downstream.send(JSON.stringify({ type: 'open', streamId: message.streamId, ok: true }));
           return;
         }
         streams.set(message.streamId, { endpoint: message.endpoint, preservedTaskCalls: new Set() });
@@ -439,7 +447,11 @@ export function createHostSwitcher(config, {
   function proxyUpgrade(request, socket, head, device, path) {
     const target = targetUrl(device, path);
     void authorize(device).then(async (cookie) => {
-      if (path === '/api/remote.mux' && slimConfig.enabled) {
+      // The mux always goes through the JSON proxy: it owns stream bookkeeping and
+      // keeps SHELL_OWNED_STREAMS effective. `slim` only decides whether payloads
+      // are trimmed inside that layer — tying the proxy itself to the slim switch
+      // would silently re-open the shell to a remote plugin graph.
+      if (path === '/api/remote.mux') {
         try {
           if (await proxyUpgradeSlim(request, socket, head, device, target, cookie)) return;
         } catch {

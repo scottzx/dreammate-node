@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { createServer } from 'node:http';
@@ -77,6 +78,15 @@ test('maps proxy paths and classifies DSH data paths', () => {
   for (const path of ['/assets/app.js', '/__dreammate/hosts', '/plugins/x/client.js']) {
     assert.equal(isDataPath(path), false, path);
   }
+});
+
+test('a shell-owned stream is answered with silence, never a server open frame', () => {
+  // RemoteStreamServerMessage is exactly item | error | end. Any other frame makes
+  // the client fail every stream and close the socket with 4002, so the proxy must
+  // not ack `open` at all — the stream just stays open and quiet.
+  const source = readFileSync(new URL('../src/host-switcher.js', import.meta.url), 'utf8');
+  assert.equal(/downstream\.send\(JSON\.stringify\(\{\s*type:\s*'open'/.test(source), false);
+  assert.equal(source.includes('SHELL_OWNED_STREAMS'), true);
 });
 
 test('the shell keeps its own plugin graph instead of adopting the remote one', () => {

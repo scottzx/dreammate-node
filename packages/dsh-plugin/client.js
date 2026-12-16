@@ -592,22 +592,27 @@ window.__ModuleLoader__.load({
         }, HostSwitcherFooter)));
       }
 
-      // Row-config panels do need the remote RPC. Mount them separately so their
-      // absence never affects the footer above.
-      let release;
-      try {
-        release = await ctx.remote.$mount(contribution);
-      } catch (error) {
-        // The selected Host may be an older/different DSH installation without
-        // DreamMate's row-config RPC. Host switching must still work there.
-        console.warn('[dreammate] row-config RPC unavailable on active Host', error);
-        return;
-      }
-      ctx.effect(() => release);
+      // Row-config panels do need the remote RPC, which may activate after this
+      // bundle. Declaring `remote` on a child plugin lets the loader wait for it
+      // instead of reading `ctx.remote` while it is still undefined.
       await ctx.plugin({
-        name: `${PACKAGE}/row-config-ui`,
-        inject: ['slots', 'locale', `remote.${SERVICE}`],
-        apply(uiCtx) {
+        name: `${PACKAGE}/row-config-mount`,
+        inject: ['remote'],
+        async apply(remoteCtx) {
+          let release;
+          try {
+            release = await remoteCtx.remote.$mount(contribution);
+          } catch (error) {
+            // The selected Host may be an older/different DSH installation without
+            // DreamMate's row-config RPC. Host switching must still work there.
+            console.warn('[dreammate] row-config RPC unavailable on active Host', error);
+            return;
+          }
+          remoteCtx.effect(() => release);
+          await remoteCtx.plugin({
+            name: `${PACKAGE}/row-config-ui`,
+            inject: ['slots', 'locale', `remote.${SERVICE}`],
+            apply(uiCtx) {
           uiCtx.effect(() => uiCtx.locale.register(NS, { zh, en }));
           const remote = uiCtx.remote[SERVICE];
           const api = {
@@ -627,6 +632,8 @@ window.__ModuleLoader__.load({
               inject: () => ({ api }),
             }, Component)));
           }
+            },
+          });
         },
       });
     }
