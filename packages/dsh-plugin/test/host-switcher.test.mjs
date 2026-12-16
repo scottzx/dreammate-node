@@ -73,9 +73,24 @@ test('maps proxy paths and classifies DSH data paths', () => {
   for (const path of ['/api', '/api/remote.mux', '/sidebar/ws/terminal', '/git/status', '/pet/state']) {
     assert.equal(isDataPath(path), true, path);
   }
-  for (const path of ['/assets/app.js', '/__dreammate/hosts', '/plugins/x/client.js']) {
+  // /plugins carries the remote Host's client bundles; it must be tunnelled or a
+  // switched page boots the local shell's plugins and 404s on everything else.
+  assert.equal(isDataPath('/plugins/x/client.js'), true);
+  for (const path of ['/assets/app.js', '/__dreammate/hosts', '/pluginss']) {
     assert.equal(isDataPath(path), false, path);
   }
+});
+
+test('proxies plugin client bundles so a switched page boots the remote Host assets', () => {
+  // The page loads its plugin scripts from /plugins/??<pkg>/client.js. If those
+  // stay local after a switch, every plugin the local shell lacks 404s and the
+  // remote Host looks broken while it is actually serving them fine.
+  assert.equal(isDataPath('/plugins'), true);
+  assert.equal(isDataPath('/plugins/??@deepseek-ai/dsh-api-gateway/client.js'), true);
+  assert.equal(isDataPath('/plugins/@deepseek-ai/x/assets/y.js'), true);
+  // Still a whitelist: unrelated paths must not be tunnelled.
+  assert.equal(isDataPath('/index.html'), false);
+  assert.equal(isDataPath('/pluginsx'), false);
 });
 
 test('boot patch redirects first-load HTTP and WebSocket traffic only in remote mode', () => {
