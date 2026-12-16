@@ -29,11 +29,7 @@ export const inject = ['connection', 'connection.authentication', 'webServer'];
 export const CONTROL_PATH = '/__dreammate/hosts';
 export const PROXY_PREFIX = '/__dreammate/proxy';
 export const DEFAULT_COOKIE_NAME = 'dsh_dreammate_host';
-// `/plugins` serves the client bundles the page boots from. Without it, a page
-// switched to a remote Host still pulls its plugin scripts from the local shell,
-// and any plugin the local shell does not have 404s — the remote Host looks
-// broken even though it is serving them fine.
-const DATA_PATHS = ['/api', '/sidebar', '/git', '/pet', '/plugins'];
+const DATA_PATHS = ['/api', '/sidebar', '/git', '/pet'];
 const HOP_BY_HOP = new Set([
   'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
   'te', 'trailer', 'transfer-encoding', 'upgrade', 'host', 'origin', 'referer',
@@ -179,7 +175,7 @@ export function buildBootScript(config) {
   if(!remote) return;
   var prefix=${JSON.stringify(PROXY_PREFIX)}+'/'+encodeURIComponent(active);
   function pathOf(raw){try{return new URL(raw,location.href)}catch(e){return null}}
-  function dataPath(path){return ['/api','/sidebar','/git','/pet','/plugins'].some(function(p){return path===p||path.indexOf(p+'/')===0})}
+  function dataPath(path){return ['/api','/sidebar','/git','/pet'].some(function(p){return path===p||path.indexOf(p+'/')===0})}
   function rewrite(raw){
     var u=pathOf(raw); if(!u) return raw;
     var socketScheme=u.protocol==='ws:'||u.protocol==='wss:';
