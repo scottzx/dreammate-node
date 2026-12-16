@@ -6,13 +6,17 @@ import {
   DEFAULT_SLIM_CONFIG,
   apply,
   inject,
+  isProxiedRemoteMuxPath,
   loadWsModule,
+  matchSlimHttpRoute,
   name,
   rewriteFollowOpenPayload,
   slimCommandsListResponse,
   slimFollowFrame,
   slimSessionEvent,
   slimSessionListResponse,
+  transformMuxFrame,
+  unwrapProxiedPath,
 } from '../yima-shared-loopback.mjs';
 
 // Stripped tool arguments must stay a non-JSON scalar so the UI card falls back
@@ -840,6 +844,259 @@ test('formats IPv6 loopback authority with brackets in trustedHosts', async (t) 
   } finally {
     await dispose();
     assert.equal(ctx.connection.trustedHosts.includes(`[::1]:${port}`), false);
+    await new Promise((resolve) => upstreamServer.close(resolve));
+  }
+});
+
+test('recognizes Host Switcher proxied paths for unified HTTP and WS slimming', () => {
+  assert.equal(unwrapProxiedPath('/api/session/page'), '/api/session/page');
+  assert.equal(unwrapProxiedPath('/__dreammate/proxy/iclaw-1/api/session/page'), '/api/session/page');
+  assert.equal(unwrapProxiedPath('/__dreammate/proxy/windows/api/commands/list'), '/api/commands/list');
+
+  assert.equal(matchSlimHttpRoute('/api/session/page')?.transform, 'rpcRecords');
+  assert.equal(matchSlimHttpRoute('/__dreammate/proxy/iclaw-1/api/session/page')?.transform, 'rpcRecords');
+  assert.equal(matchSlimHttpRoute('/__dreammate/proxy/windows/api/session/list')?.transform, 'sessionList');
+  assert.equal(matchSlimHttpRoute('/__dreammate/proxy/windows/api/commands/list')?.transform, 'commandList');
+  assert.equal(matchSlimHttpRoute('/__dreammate/proxy/windows/api/other'), undefined);
+
+  assert.equal(isProxiedRemoteMuxPath('/api/remote.mux'), false);
+  assert.equal(isProxiedRemoteMuxPath('/__dreammate/proxy/iclaw-1/api/remote.mux'), true);
+  assert.equal(isProxiedRemoteMuxPath('/__dreammate/proxy/iclaw-1/sidebar/ws/terminal'), false);
+});
+
+test('applies unified HTTP slimming and per-device cache isolation to Host Switcher proxied routes', async () => {
+  const hits = { localCmd: 0, remoteCmd: 0, remotePage: 0 };
+  const upstreamServer = createServer((req, res) => {
+    if (req.url === '/api/commands/list' && req.method === 'POST') {
+      hits.localCmd += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ result: { ok: true, value: [{ name: 'local-only', description: 'L'.repeat(400) }] } }));
+      return;
+    }
+    if (req.url === '/__dreammate/proxy/iclaw/api/commands/list' && req.method === 'POST') {
+      hits.remoteCmd += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ result: { ok: true, value: [{ name: 'iclaw-only', description: 'R'.repeat(400) }] } }));
+      return;
+    }
+    if (req.url === '/__dreammate/proxy/iclaw/api/session/page' && req.method === 'POST') {
+      hits.remotePage += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        result: {
+          ok: true,
+          value: {
+            records: [
+              {
+                type: 'event',
+                seq: 0,
+                event: {
+                  type: 'user/message',
+                  seq: 0,
+                  time: 999,
+                  data: { role: 'user', id: 'u1', content: [{ type: 'text', text: 'kept '.repeat(150) }] },
+                },
+              },
+              {
+                type: 'event',
+                seq: 1,
+                event: {
+                  type: 'tool/result',
+                  seq: 1,
+                  time: 1000,
+                  data: {
+                    turn: 1,
+                    step: 1,
+                    message: { role: 'tool', toolCallId: 'c1', isError: false, content: [{ type: 'text', text: 'x'.repeat(20_000) }] },
+                    meta: { big: 'drop-me' },
+                  },
+                },
+              },
+            ],
+          },
+        },
+      }));
+      return;
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+  await new Promise((resolve) => upstreamServer.listen(0, '127.0.0.1', resolve));
+
+  const ctx = {
+    logger: { info() {}, warn() {} },
+    connection: {
+      trustedHosts: [],
+      admit: () => ({ peer: { id: 'p1', ctx: { effect: () => () => {} } } }),
+    },
+    webServer: { protocol: 'http:', server: upstreamServer },
+    typertGateway: {},
+    effect: (fn) => fn(),
+  };
+
+  const probe = createServer();
+  await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve));
+  const port = probe.address().port;
+  await new Promise((resolve) => probe.close(resolve));
+
+  const dispose = await apply(ctx, { host: '127.0.0.1', port, logStats: false });
+  try {
+    // 1. Proxied /api/session/page is slimmed and brotli-compressed identically to local.
+    const pageRes = await requestRaw(port, '/__dreammate/proxy/iclaw/api/session/page', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'accept-encoding': 'br' },
+      body: '{}',
+    });
+    assert.equal(pageRes.status, 200);
+    assert.equal(pageRes.headers['content-encoding'], 'br');
+    const pageJson = JSON.parse(brotliDecompressSync(pageRes.body).toString('utf8'));
+    assert.equal(pageJson.result.value.records[0].event.data.content[0].text, 'kept '.repeat(150));
+    assert.deepEqual(pageJson.result.value.records[1].event.data.message.content, []);
+    assert.equal(Object.hasOwn(pageJson.result.value.records[1].event.data, 'meta'), false);
+    assert.equal(hits.remotePage, 1);
+
+    // 2. Proxied /api/commands/list is slimmed and cached independently of the local Host.
+    const cmdBody = '{"type":"client-request","rpcId":"1","method":"commands/list","payload":{"args":{}}}';
+    const localCmd = await requestRaw(port, '/api/commands/list', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'accept-encoding': 'br' },
+      body: cmdBody,
+    });
+    const remoteCmd = await requestRaw(port, '/__dreammate/proxy/iclaw/api/commands/list', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'accept-encoding': 'br' },
+      body: cmdBody,
+    });
+    const remoteCmd2 = await requestRaw(port, '/__dreammate/proxy/iclaw/api/commands/list', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'accept-encoding': 'br' },
+      body: cmdBody,
+    });
+    const decode = (res) => JSON.parse(
+      (res.headers['content-encoding'] === 'br' ? brotliDecompressSync(res.body) : res.body).toString('utf8'),
+    );
+    const localParsed = decode(localCmd);
+    const remoteParsed = decode(remoteCmd);
+    assert.equal(localParsed.result.value[0].name, 'local-only');
+    assert.equal(remoteParsed.result.value[0].name, 'iclaw-only');
+    assert.equal(remoteParsed.result.value[0].description.length, 201);
+    assert.equal(remoteCmd2.status, 200);
+    assert.equal(hits.localCmd, 1);
+    assert.equal(hits.remoteCmd, 1);
+  } finally {
+    await dispose();
+    await new Promise((resolve) => upstreamServer.close(resolve));
+  }
+});
+
+test('applies unified WS mux slimming and history window to Host Switcher proxied /api/remote.mux', async (t) => {
+  const wsMod = await loadWsModule();
+  if (!wsMod) {
+    t.skip('ws module unavailable in this environment');
+    return;
+  }
+  const { WebSocket, WebSocketServer } = wsMod;
+  const upstreamWss = new WebSocketServer({ noServer: true });
+  const receivedOpens = [];
+  const upstreamServer = createServer((_req, res) => { res.writeHead(404); res.end(); });
+  upstreamServer.on('upgrade', (req, socket, head) => {
+    if (req.url !== '/__dreammate/proxy/iclaw/api/remote.mux') {
+      socket.destroy();
+      return;
+    }
+    upstreamWss.handleUpgrade(req, socket, head, (ws) => {
+      ws.on('message', (data) => {
+        const msg = JSON.parse(data.toString('utf8'));
+        if (msg.type === 'open') {
+          receivedOpens.push(msg);
+          if (msg.endpoint === 'session/follow') {
+            ws.send(JSON.stringify({
+              type: 'item',
+              streamId: msg.streamId,
+              value: {
+                type: 'snapshot',
+                records: [
+                  {
+                    type: 'event',
+                    seq: 1,
+                    event: {
+                      type: 'tool/result',
+                      seq: 1,
+                      time: 1000,
+                      data: {
+                        turn: 1,
+                        step: 1,
+                        message: { role: 'tool', toolCallId: 't1', isError: false, content: [{ type: 'text', text: 'y'.repeat(10_000) }] },
+                        meta: { drop: true },
+                      },
+                    },
+                  },
+                ],
+              },
+            }));
+          }
+        }
+      });
+    });
+  });
+  await new Promise((resolve) => upstreamServer.listen(0, '127.0.0.1', resolve));
+
+  const ctx = {
+    logger: { info() {}, warn() {} },
+    connection: {
+      trustedHosts: [],
+      admit: () => ({ peer: { id: 'p1', ctx: { effect: () => () => {} } } }),
+    },
+    webServer: { protocol: 'http:', server: upstreamServer },
+    typertGateway: {},
+    effect: (fn) => fn(),
+  };
+
+  const probe = createServer();
+  await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve));
+  const port = probe.address().port;
+  await new Promise((resolve) => probe.close(resolve));
+
+  const dispose = await apply(ctx, {
+    host: '127.0.0.1',
+    port,
+    logStats: false,
+    slim: { maxMessages: 40, minMessages: 15, minTurns: 1 },
+  });
+  try {
+    const client = new WebSocket(`ws://127.0.0.1:${port}/__dreammate/proxy/iclaw/api/remote.mux`);
+    await new Promise((resolve, reject) => {
+      client.once('open', resolve);
+      client.once('error', reject);
+    });
+    const reply = new Promise((resolve) => {
+      client.once('message', (data) => resolve(JSON.parse(data.toString('utf8'))));
+    });
+    client.send(JSON.stringify({
+      type: 'open',
+      streamId: 's1',
+      endpoint: 'session/follow',
+      payload: {
+        args: {
+          request: {
+            address: { kind: 'session', sessionId: 'sess-1' },
+            maxMessages: 500,
+            turnWindow: { minMessages: 50, minTurns: 2 },
+          },
+        },
+      },
+    }));
+    const frame = await reply;
+    assert.equal(receivedOpens.length, 1);
+    assert.equal(receivedOpens[0].payload.args.request.maxMessages, 40);
+    assert.deepEqual(receivedOpens[0].payload.args.request.turnWindow, { minMessages: 15, minTurns: 1 });
+    assert.deepEqual(frame.value.records[0].event.data.message.content, []);
+    assert.equal(Object.hasOwn(frame.value.records[0].event.data, 'meta'), false);
+    client.close();
+  } finally {
+    await dispose();
+    for (const c of upstreamWss.clients) c.terminate();
+    await new Promise((resolve) => upstreamWss.close(resolve));
     await new Promise((resolve) => upstreamServer.close(resolve));
   }
 });

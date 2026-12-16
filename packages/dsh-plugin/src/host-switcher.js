@@ -13,15 +13,7 @@
 import { readFile } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
-import {
-  DEFAULT_SLIM_CONFIG,
-  isTaskToolName,
-  loadWsModule,
-  resolveSlimConfig,
-  rewriteFollowOpenPayload,
-  slimFollowFrame,
-  slimSessionEvent,
-} from '../yima-shared-loopback.mjs';
+import { loadWsModule } from '../yima-shared-loopback.mjs';
 
 export const name = 'dreammate-host-switcher';
 export const inject = ['connection', 'connection.authentication', 'webServer'];
@@ -108,11 +100,10 @@ export function resolveHostSwitcherConfig(raw = {}) {
   if (devices.length > 0 && !devices.some((device) => device.local)) {
     devices[0] = Object.freeze({ ...devices[0], local: true });
   }
-  // A phone on a slow link should not receive the same history window as a
-  // desktop. The window is a request-time budget, so it has to be resolved here
-  // and handed to the proxy rather than trimmed after the bytes arrive.
-  const slim = resolveSlimConfig(raw.slim);
-  return Object.freeze({ cookieName, devices: Object.freeze(devices), slim });
+  // Slimming is owned centrally by yima-shared-loopback (the web/remote entry)
+  // so switched remote Hosts follow the exact same trimming & compression policy
+  // as the local Host without maintaining a second slimming layer here.
+  return Object.freeze({ cookieName, devices: Object.freeze(devices) });
 }
 
 export function parseCookies(header = '') {
@@ -253,7 +244,6 @@ export function createHostSwitcher(config, {
   readTokenFile = (path) => readFile(path, 'utf8'),
   fetchImpl = globalThis.fetch,
   timeoutMs = 15_000,
-  slimConfig = DEFAULT_SLIM_CONFIG,
 } = {}) {
   const cookieCache = new Map();
 
@@ -362,47 +352,45 @@ export function createHostSwitcher(config, {
     upstream.end();
   }
 
-  async function proxyUpgradeSlim(request, socket, head, device, target, cookie) {
+  async function proxyUpgradeMux(request, socket, head, device, target, cookie) {
     const wsModule = await loadWsModule();
     if (!wsModule) return false;
     const { WebSocket, WebSocketServer } = wsModule;
     const server = new WebSocketServer({ noServer: true, perMessageDeflate: false });
-    const streams = new Map();
+    const shellOwnedStreams = new Set();
     const pending = [];
     let upstream;
     let downstream;
     const textOf = (data) => Buffer.isBuffer(data) ? data.toString('utf8') : Buffer.from(data).toString('utf8');
 
-    const forwardClient = (data) => {
+    const forwardClient = (data, isBinary = false) => {
       if (!upstream || upstream.readyState !== WebSocket.OPEN) {
-        pending.push(data);
+        pending.push([data, isBinary]);
         return;
       }
-      let message;
+      if (isBinary) {
+        upstream.send(data, { binary: true });
+        return;
+      }
       const text = textOf(data);
-      try { message = JSON.parse(text); } catch { upstream.send(data); return; }
+      let message;
+      try { message = JSON.parse(text); } catch { upstream.send(text); return; }
       // A shell-owned stream never reached the Host, so its cancel/end must not be
       // forwarded either; just drop the bookkeeping.
       if ((message?.type === 'cancel' || message?.type === 'end')
-          && streams.get(message.streamId)?.shellOwned) {
-        streams.delete(message.streamId);
+          && shellOwnedStreams.has(message.streamId)) {
+        shellOwnedStreams.delete(message.streamId);
         return;
       }
-      if (message?.type === 'open') {
-        if (SHELL_OWNED_STREAMS.has(message.endpoint)) {
-          // The mux protocol has no server-side `open` ack: a Host only ever sends
-          // `item` / `error` / `end`. Replying with anything else makes the client
-          // treat it as an invalid frame, fail every stream and close the socket
-          // with 4002 — so this stream simply stays open and silent.
-          streams.set(message.streamId, { endpoint: message.endpoint, shellOwned: true, preservedTaskCalls: new Set() });
-          return;
-        }
-        streams.set(message.streamId, { endpoint: message.endpoint, preservedTaskCalls: new Set() });
-        if (message.endpoint === 'session/follow' && slimConfig.enabled) {
-          message = { ...message, payload: rewriteFollowOpenPayload(message.payload, slimConfig) };
-        }
+      if (message?.type === 'open' && SHELL_OWNED_STREAMS.has(message.endpoint)) {
+        // The mux protocol has no server-side `open` ack: a Host only ever sends
+        // `item` / `error` / `end`. Replying with anything else makes the client
+        // treat it as an invalid frame, fail every stream and close the socket
+        // with 4002 — so this stream simply stays open and silent.
+        shellOwnedStreams.add(message.streamId);
+        return;
       }
-      upstream.send(JSON.stringify(message));
+      upstream.send(text);
     };
 
     server.handleUpgrade(request, socket, head, (ws) => {
@@ -414,28 +402,26 @@ export function createHostSwitcher(config, {
         headers: { host: target.host, origin: target.origin, cookie },
       });
       upstream.on('open', () => {
-        while (pending.length) forwardClient(pending.shift());
-      });
-      upstream.on('message', (data) => {
-        let message;
-        const text = textOf(data);
-        try { message = JSON.parse(text); } catch { downstream.send(data); return; }
-        const stream = streams.get(message.streamId);
-        if (stream?.shellOwned) return;
-        if (message?.type === 'item' && stream?.endpoint === 'session/follow' && slimConfig.enabled) {
-          message = { ...message, value: slimFollowFrame(message.value, slimConfig) };
-        } else if (message?.type === 'item' && stream?.endpoint === 'session/observeEvent'
-            && message.value?.type === 'event' && message.value.event) {
-          const event = message.value.event;
-          if (event.type === 'tool/call' && slimConfig.preserveTaskTools && isTaskToolName(event.data?.name)) {
-            stream.preservedTaskCalls.add(String(event.data.callId));
-          }
-          const nextEvent = slimConfig.enabled
-            ? slimSessionEvent(event, slimConfig, stream.preservedTaskCalls)
-            : event;
-          message = { ...message, value: { ...message.value, event: nextEvent } };
+        while (pending.length) {
+          const [data, isBinary] = pending.shift();
+          forwardClient(data, isBinary);
         }
-        downstream.send(JSON.stringify(message));
+      });
+      upstream.on('message', (data, isBinary = false) => {
+        if (isBinary) {
+          downstream.send(data, { binary: true });
+          return;
+        }
+        const text = textOf(data);
+        if (shellOwnedStreams.size > 0) {
+          try {
+            const message = JSON.parse(text);
+            if (shellOwnedStreams.has(message?.streamId)) return;
+          } catch {
+            // Non-JSON payload passes through verbatim.
+          }
+        }
+        downstream.send(text);
       });
       downstream.on('message', forwardClient);
       downstream.on('close', () => { upstream.close(); server.close(); });
@@ -449,13 +435,12 @@ export function createHostSwitcher(config, {
   function proxyUpgrade(request, socket, head, device, path) {
     const target = targetUrl(device, path);
     void authorize(device).then(async (cookie) => {
-      // The mux always goes through the JSON proxy: it owns stream bookkeeping and
-      // keeps SHELL_OWNED_STREAMS effective. `slim` only decides whether payloads
-      // are trimmed inside that layer — tying the proxy itself to the slim switch
-      // would silently re-open the shell to a remote plugin graph.
+      // The mux always goes through the JSON proxy to keep SHELL_OWNED_STREAMS
+      // isolated from remote plugin graphs. All payload slimming lives centrally
+      // in yima-shared-loopback on the web entry.
       if (path === '/api/remote.mux') {
         try {
-          if (await proxyUpgradeSlim(request, socket, head, device, target, cookie)) return;
+          if (await proxyUpgradeMux(request, socket, head, device, target, cookie)) return;
         } catch {
           // Fall back to transparent upgrade when the optional ws module is unavailable.
         }
@@ -480,7 +465,7 @@ function socketError(socket, status, reason) {
 /** DSH Host row: control API, authenticated reverse proxy, and boot injection. */
 export async function apply(ctx, rawConfig = {}) {
   const config = resolveHostSwitcherConfig(rawConfig);
-  const switcher = createHostSwitcher(config, { slimConfig: config.slim });
+  const switcher = createHostSwitcher(config);
 
   function requireAdmission(request, response) {
     const admission = ctx.connection.admit(request);

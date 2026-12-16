@@ -48,17 +48,20 @@ test('resolves devices, defaults the first local device, and redacts credentials
   ] }), /http or https/);
 });
 
-test('carries a slim history window so a slow link does not get the full transcript', () => {
-  const base = { devices: [{ id: 'a', url: 'http://127.0.0.1:3088' }] };
-  // Default: unchanged behaviour, the proxy keeps the shipped 200-message window.
-  assert.equal(resolveHostSwitcherConfig(base).slim.maxMessages, 200);
-  // A tuned window must reach the proxy, which rewrites session/follow requests.
-  const tuned = resolveHostSwitcherConfig({ ...base, slim: { maxMessages: 40, minMessages: 15, minTurns: 1 } });
-  assert.equal(tuned.slim.maxMessages, 40);
-  assert.equal(tuned.slim.minMessages, 15);
-  assert.equal(tuned.slim.minTurns, 1);
-  // `slim: false` is the documented escape hatch and must stay available.
-  assert.equal(resolveHostSwitcherConfig({ ...base, slim: false }).slim.enabled, false);
+test('stays focused on host switching and ignores legacy slim fields', () => {
+  // Slimming lives centrally in yima-shared-loopback so switched remote Hosts
+  // share the exact same HTTP + WS trimming & compression policy as the local
+  // Host. Unknown legacy fields (such as an older `slim` block) are ignored
+  // cleanly rather than breaking startup.
+  const resolved = resolveHostSwitcherConfig({
+    devices: [{ id: 'a', url: 'http://127.0.0.1:3088' }],
+    slim: { maxMessages: 40, minMessages: 15, minTurns: 1 },
+  });
+  assert.equal('slim' in resolved, false);
+  const source = readFileSync(new URL('../src/host-switcher.js', import.meta.url), 'utf8');
+  assert.equal(source.includes('rewriteFollowOpenPayload'), false);
+  assert.equal(source.includes('slimFollowFrame'), false);
+  assert.equal(source.includes('slimSessionEvent'), false);
 });
 
 test('selects only configured devices from the preference cookie', () => {
@@ -78,23 +81,6 @@ test('maps proxy paths and classifies DSH data paths', () => {
   for (const path of ['/assets/app.js', '/__dreammate/hosts', '/plugins/x/client.js']) {
     assert.equal(isDataPath(path), false, path);
   }
-});
-
-test('slim: false really disables trimming, not just the mux listener', () => {
-  // resolveSlimConfig(false) keeps the default budgets and still reports
-  // enabled: false, so every call site must gate on enabled — otherwise
-  // "disabled" would keep rewriting payloads with the default window.
-  const source = readFileSync(new URL('../src/host-switcher.js', import.meta.url), 'utf8');
-  const lines = source.split('\n');
-  // Each of the three trimming call sites must sit behind `slimConfig.enabled`.
-  const guarded = (marker) => {
-    const at = lines.findIndex((line) => line.includes(marker));
-    assert.notEqual(at, -1, marker);
-    return lines.slice(Math.max(0, at - 3), at + 1).some((line) => line.includes('slimConfig.enabled'));
-  };
-  assert.equal(guarded('rewriteFollowOpenPayload(message.payload, slimConfig)'), true);
-  assert.equal(guarded('slimFollowFrame(message.value, slimConfig)'), true);
-  assert.equal(guarded('slimSessionEvent(event, slimConfig'), true);
 });
 
 test('a shell-owned stream is answered with silence, never a server open frame', () => {

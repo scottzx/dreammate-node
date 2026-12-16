@@ -32,9 +32,10 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { brotliCompress, constants as zlibConstants, gunzip, gzip } from 'node:zlib';
+import { brotliCompress, brotliDecompress, constants as zlibConstants, gunzip, gzip } from 'node:zlib';
 
 const brotliCompressAsync = promisify(brotliCompress);
+const brotliDecompressAsync = promisify(brotliDecompress);
 const gzipAsync = promisify(gzip);
 const gunzipAsync = promisify(gunzip);
 
@@ -42,6 +43,24 @@ export const name = 'yima-shared-loopback';
 export const inject = ['connection', 'connection.authentication', 'webServer', 'typertGateway'];
 
 const REMOTE_STREAM_MUX_PATH = '/api/remote.mux';
+const HOST_SWITCHER_PROXY_RE = /^\/__dreammate\/proxy\/[^/]+(\/.*)$/;
+
+/** Strip the Host Switcher proxy mount (`/__dreammate/proxy/<id>`) when present. */
+export function unwrapProxiedPath(pathname) {
+  const match = HOST_SWITCHER_PROXY_RE.exec(pathname);
+  return match ? match[1] : pathname;
+}
+
+/** Resolve the slim HTTP route for either a local path or a Host Switcher proxied path. */
+export function matchSlimHttpRoute(pathname) {
+  return SLIM_HTTP_ROUTES.get(unwrapProxiedPath(pathname));
+}
+
+/** Whether an upgrade path targets a Host Switcher proxied `/api/remote.mux` socket. */
+export function isProxiedRemoteMuxPath(pathname) {
+  const match = HOST_SWITCHER_PROXY_RE.exec(pathname);
+  return match !== null && match[1] === REMOTE_STREAM_MUX_PATH;
+}
 // Every proxied HTTP route: the two history paging endpoints plus the list
 // endpoints a remote browser pulls on its first frame.
 const SLIM_HTTP_ROUTES = new Map([
@@ -873,6 +892,26 @@ function bindPeer(websocket, peer) {
   }
 }
 
+export function transformMuxFrame(endpoint, value, slimConfig = DEFAULT_SLIM_CONFIG, preservedTaskCalls) {
+  if (endpoint === 'session/follow') {
+    return slimFollowFrame(value, slimConfig);
+  }
+  if (endpoint === 'session/observeEvent' && value && typeof value === 'object' && value.type === 'event') {
+    if (value.event?.type === 'tool/call' && slimConfig.preserveTaskTools && isTaskToolName(value.event.data?.name)) {
+      preservedTaskCalls?.add(String(value.event.data.callId));
+    }
+    const nextEvent = slimSessionEvent(value.event, slimConfig, preservedTaskCalls);
+    return nextEvent === value.event ? value : { ...value, event: nextEvent };
+  }
+  return value;
+}
+
+function safeCloseCode(code) {
+  if (code === 1000) return 1000;
+  if (Number.isInteger(code) && code >= 3000 && code <= 4999) return code;
+  return undefined;
+}
+
 class SlimRemoteMuxServer {
   constructor({ WebSocket, WebSocketServer, wireStream, slimConfig, options = {}, logger }) {
     this.WebSocket = WebSocket;
@@ -935,6 +974,158 @@ class SlimRemoteMuxServer {
     });
   }
 
+  /**
+   * Bridge a Host Switcher proxied `/__dreammate/proxy/<id>/api/remote.mux` socket
+   * through the exact same slimming, WS deflate compression, and heartbeat policy
+   * as the local mux, forwarding upstream to the local DSH carrier (where the
+   * switcher performs auth and shell-owned stream isolation).
+   */
+  handleProxyUpgrade(req, socket, head, upstreamTarget) {
+    this.server.handleUpgrade(req, socket, head, (websocket) => {
+      const alive = () => { this.missedHeartbeats.set(websocket, 0); };
+      alive();
+      this.startHeartbeat();
+
+      let resolveDone;
+      const done = new Promise((resolve) => { resolveDone = resolve; });
+      this.connections.add(done);
+      void done.then(() => { this.connections.delete(done); });
+
+      const streams = new Map();
+      const pending = [];
+      const headers = {};
+      for (const key of ['host', 'origin', 'referer', 'cookie']) {
+        if (req.headers[key] !== undefined) headers[key] = req.headers[key];
+      }
+      const upstreamUrl = `ws://${formatAuthority(upstreamTarget.host, upstreamTarget.port)}${req.url ?? '/'}`;
+      const upstream = new this.WebSocket(upstreamUrl, {
+        perMessageDeflate: false,
+        headers,
+      });
+
+      const sendDownstream = (text) => {
+        if (websocket.readyState !== this.WebSocket.OPEN) return 0;
+        const byteLength = Buffer.byteLength(text, 'utf8');
+        websocket.send(text, {
+          compress: this.compression && text.length >= COMPRESS_THRESHOLD_BYTES,
+        }, () => {});
+        return byteLength;
+      };
+
+      const forwardClient = (data, isBinary) => {
+        alive();
+        if (upstream.readyState !== this.WebSocket.OPEN) {
+          if (upstream.readyState === this.WebSocket.CONNECTING) {
+            pending.push([data, isBinary]);
+          }
+          return;
+        }
+        if (isBinary) {
+          upstream.send(data, { binary: true });
+          return;
+        }
+        const text = rawToText(data);
+        let message;
+        try {
+          message = JSON.parse(text);
+        } catch {
+          upstream.send(text);
+          return;
+        }
+        if (message?.type === 'open' && typeof message.streamId === 'string' && typeof message.endpoint === 'string') {
+          streams.set(message.streamId, { endpoint: message.endpoint, preservedTaskCalls: new Set() });
+          if (message.endpoint === 'session/follow') {
+            message = { ...message, payload: rewriteFollowOpenPayload(message.payload, this.slimConfig) };
+          }
+          upstream.send(JSON.stringify(message));
+          return;
+        }
+        upstream.send(text);
+      };
+
+      upstream.on('open', () => {
+        while (pending.length) {
+          const [data, isBinary] = pending.shift();
+          forwardClient(data, isBinary);
+        }
+      });
+
+      upstream.on('message', (data, isBinary) => {
+        if (websocket.readyState !== this.WebSocket.OPEN) return;
+        if (isBinary) {
+          websocket.send(data, { binary: true });
+          return;
+        }
+        const text = rawToText(data);
+        let message;
+        try {
+          message = JSON.parse(text);
+        } catch {
+          sendDownstream(text);
+          return;
+        }
+        const stream = typeof message?.streamId === 'string' ? streams.get(message.streamId) : undefined;
+        let outText = text;
+        if (message?.type === 'item' && stream) {
+          const nextValue = transformMuxFrame(stream.endpoint, message.value, this.slimConfig, stream.preservedTaskCalls);
+          if (nextValue !== message.value) {
+            message = { ...message, value: nextValue };
+            outText = JSON.stringify(message);
+          }
+          const sentBytes = sendDownstream(outText);
+          if (this.logStats && stream.endpoint === 'session/follow' && message.value && typeof message.value === 'object' && message.value.type === 'snapshot') {
+            const count = Array.isArray(message.value.records) ? message.value.records.length : 0;
+            const msg = `[yima-shared-loopback] ${req.url} session/follow snapshot (${count} records): ${(sentBytes / 1024).toFixed(1)} KB on wire`;
+            if (this.logger?.info) this.logger.info(msg);
+            else console.log(msg);
+          }
+          return;
+        }
+        if ((message?.type === 'end' || message?.type === 'error') && typeof message.streamId === 'string') {
+          streams.delete(message.streamId);
+        }
+        sendDownstream(outText);
+      });
+
+      let finished = false;
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        resolveDone();
+      };
+
+      websocket.on('pong', alive);
+      websocket.on('message', forwardClient);
+      websocket.on('close', () => {
+        if (upstream.readyState === this.WebSocket.OPEN || upstream.readyState === this.WebSocket.CONNECTING) {
+          upstream.terminate();
+        }
+        finish();
+      });
+      websocket.on('error', () => {
+        if (upstream.readyState === this.WebSocket.OPEN || upstream.readyState === this.WebSocket.CONNECTING) {
+          upstream.terminate();
+        }
+        finish();
+      });
+      upstream.on('close', (code, reason) => {
+        if (websocket.readyState === this.WebSocket.OPEN || websocket.readyState === this.WebSocket.CONNECTING) {
+          const forwardCode = safeCloseCode(code);
+          if (forwardCode !== undefined) websocket.close(forwardCode, reason?.toString('utf8') ?? '');
+          else websocket.close(1000);
+        }
+        finish();
+      });
+      upstream.on('error', (error) => {
+        this.logger?.warn?.('[yima-shared-loopback] proxied mux upstream error:', error);
+        if (websocket.readyState === this.WebSocket.OPEN || websocket.readyState === this.WebSocket.CONNECTING) {
+          websocket.close(1011, 'upstream mux unavailable');
+        }
+        finish();
+      });
+    });
+  }
+
   async close() {
     if (this.heartbeatTimer !== undefined) {
       clearInterval(this.heartbeatTimer);
@@ -987,6 +1178,7 @@ class SlimMuxConnection {
     this.logger = deps.logger;
     this.alive = deps.alive;
     this.streams = new Map();
+    this.preservedTaskCalls = new Set();
     this.writes = Promise.resolve();
   }
 
@@ -1107,17 +1299,7 @@ class SlimMuxConnection {
   }
 
   transformFrame(endpoint, value) {
-    if (endpoint === 'session/follow') {
-      return slimFollowFrame(value, this.slimConfig);
-    }
-    if (endpoint === 'session/observeEvent' && value && typeof value === 'object' && value.type === 'event') {
-      if (value.event?.type === 'tool/call' && this.slimConfig.preserveTaskTools && isTaskToolName(value.event.data?.name)) {
-        this.preservedTaskCalls.add(String(value.event.data.callId));
-      }
-      const nextEvent = slimSessionEvent(value.event, this.slimConfig, this.preservedTaskCalls);
-      return nextEvent === value.event ? value : { ...value, event: nextEvent };
-    }
-    return value;
+    return transformMuxFrame(endpoint, value, this.slimConfig, this.preservedTaskCalls);
   }
 
   async sendFailure(streamId, failure) {
@@ -1416,7 +1598,11 @@ async function proxySlimHttp(req, res, {
 
         try {
           const encoding = String(outHeaders['content-encoding'] ?? '').toLowerCase();
-          const plainBuf = encoding === 'gzip' ? await gunzipAsync(rawBuf) : rawBuf;
+          const plainBuf = encoding === 'gzip'
+            ? await gunzipAsync(rawBuf)
+            : encoding === 'br'
+              ? await brotliDecompressAsync(rawBuf)
+              : rawBuf;
           const parsed = JSON.parse(plainBuf.toString('utf8'));
           const { body, changed } = transform(parsed, slimConfig);
           const outJsonBuf = changed ? Buffer.from(JSON.stringify(body), 'utf8') : plainBuf;
@@ -1535,7 +1721,11 @@ async function proxyCompressedAsset(req, res, {
 
         try {
           const encoding = String(outHeaders['content-encoding'] ?? '').toLowerCase();
-          const plainBuf = encoding === 'gzip' ? await gunzipAsync(rawBuf) : rawBuf;
+          const plainBuf = encoding === 'gzip'
+            ? await gunzipAsync(rawBuf)
+            : encoding === 'br'
+              ? await brotliDecompressAsync(rawBuf)
+              : rawBuf;
           const { buffer: wireBuf, encoding: wireEncoding } = await encodePayload(plainBuf, req, slimConfig, 6);
           if (res.destroyed || res.writableEnded) return;
           if (wireEncoding === undefined) delete outHeaders['content-encoding'];
@@ -1618,15 +1808,15 @@ export function apply(ctx, config = {}) {
   return ctx.effect(async () => {
     let mux = undefined;
     if (slimConfig.enabled) {
-      if (typeof connection.admit === 'function'
-          && typeof gateway?.wireStream?.open === 'function'
-          && typeof gateway?.wireStream?.failure === 'function') {
+      if (typeof connection.admit === 'function') {
+        const hasWireStream = typeof gateway?.wireStream?.open === 'function'
+          && typeof gateway?.wireStream?.failure === 'function';
         const wsMod = await loadWsModule();
         if (wsMod) {
           mux = new SlimRemoteMuxServer({
             WebSocket: wsMod.WebSocket,
             WebSocketServer: wsMod.WebSocketServer,
-            wireStream: gateway.wireStream,
+            wireStream: hasWireStream ? gateway.wireStream : undefined,
             slimConfig,
             options: {
               heartbeatIntervalMs,
@@ -1636,11 +1826,14 @@ export function apply(ctx, config = {}) {
             },
             logger: ctx.logger,
           });
+          if (!hasWireStream) {
+            ctx.logger?.warn?.('[yima-shared-loopback] typertGateway.wireStream unavailable; local /api/remote.mux slimming disabled');
+          }
         } else {
           ctx.logger?.warn?.('[yima-shared-loopback] ws package unavailable; /api/remote.mux slimming disabled');
         }
       } else {
-        ctx.logger?.warn?.('[yima-shared-loopback] typertGateway.wireStream unavailable; /api/remote.mux slimming disabled');
+        ctx.logger?.warn?.('[yima-shared-loopback] connection.admit unavailable; /api/remote.mux slimming disabled');
       }
     }
 
@@ -1665,7 +1858,7 @@ export function apply(ctx, config = {}) {
     const server = createServer((req, res) => {
       const pathname = readPathname(req.url);
       if (slimConfig.enabled) {
-        const route = SLIM_HTTP_ROUTES.get(pathname);
+        const route = matchSlimHttpRoute(pathname);
         if (route !== undefined && route.methods.includes(req.method)) {
           const upstreamTarget = readUpstreamTarget(carrier);
           if (upstreamTarget !== undefined) {
@@ -1711,7 +1904,16 @@ export function apply(ctx, config = {}) {
     });
 
     server.on('upgrade', (req, socket, head) => {
-      if (!mux || readPathname(req.url) !== REMOTE_STREAM_MUX_PATH) {
+      const pathname = readPathname(req.url);
+      const isLocalMux = pathname === REMOTE_STREAM_MUX_PATH && Boolean(mux?.wireStream);
+      const isProxiedMux = !isLocalMux && Boolean(mux) && isProxiedRemoteMuxPath(pathname);
+      if (!isLocalMux && !isProxiedMux) {
+        upstream.emit('upgrade', req, socket, head);
+        return;
+      }
+
+      const upstreamTarget = isProxiedMux ? readUpstreamTarget(carrier) : undefined;
+      if (isProxiedMux && upstreamTarget === undefined) {
         upstream.emit('upgrade', req, socket, head);
         return;
       }
@@ -1728,7 +1930,8 @@ export function apply(ctx, config = {}) {
       }
 
       try {
-        mux.handleUpgrade(req, socket, head, admission.peer);
+        if (isLocalMux) mux.handleUpgrade(req, socket, head, admission.peer);
+        else mux.handleProxyUpgrade(req, socket, head, upstreamTarget);
       } catch (error) {
         socket.destroy();
         ctx.logger?.warn?.('[yima-shared-loopback] mux upgrade failed:', error);
