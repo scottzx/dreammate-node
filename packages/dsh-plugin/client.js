@@ -574,10 +574,26 @@ window.__ModuleLoader__.load({
       );
     }
 
-    const inject = ['slots', 'locale', 'remote'];
+    // The footer switcher is the only way back from a remote Host, so it must not
+    // depend on anything the remote Host provides. `remote` is absent whenever the
+    // active Host lacks api-remotes (or its api-gateway failed to load), and
+    // `dreammateRowConfig` is absent on any Host without this bundle — either
+    // would take the dropdown away exactly when it is needed.
+    const inject = ['slots', 'locale'];
 
     async function apply(ctx) {
       ctx.effect(() => ctx.locale.register(HOST_SWITCHER_NS, { zh, en }));
+      if (window.location.protocol === 'http:' || window.location.protocol === 'https:') {
+        ctx.effect(() => ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({
+          name: 'sidebar.footer.action',
+          id: 'dreammate-host-switcher',
+          locale: HOST_SWITCHER_NS,
+          inject: () => ({ t: ctx.locale.bind(HOST_SWITCHER_NS) }),
+        }, HostSwitcherFooter)));
+      }
+
+      // Row-config panels do need the remote RPC. Mount them separately so their
+      // absence never affects the footer above.
       let release;
       try {
         release = await ctx.remote.$mount(contribution);
@@ -598,14 +614,6 @@ window.__ModuleLoader__.load({
             read: (input) => remote.read(input),
             save: (input) => remote.save(input),
           };
-          if (window.location.protocol === 'http:' || window.location.protocol === 'https:') {
-            uiCtx.effect(() => uiCtx.slots.inject('sidebar.footer.action', () => uiCtx.slots.register({
-              name: 'sidebar.footer.action',
-              id: 'dreammate-host-switcher',
-              locale: HOST_SWITCHER_NS,
-              inject: () => ({ t: uiCtx.locale.bind(HOST_SWITCHER_NS) }),
-            }, HostSwitcherFooter)));
-          }
           const rows = [
             ['dreammate-node', DreamMateNodePanel],
             ['yima-tailnet-trust', TailnetTrustPanel],

@@ -30,6 +30,14 @@ export const CONTROL_PATH = '/__dreammate/hosts';
 export const PROXY_PREFIX = '/__dreammate/proxy';
 export const DEFAULT_COOKIE_NAME = 'dsh_dreammate_host';
 const DATA_PATHS = ['/api', '/sidebar', '/git', '/pet'];
+// The browser shell — HTML and every /plugins bundle — always comes from the
+// local Host; the switcher only proxies data. A remote `pluginEvents/follow`
+// stream would push that Host's own plugin graph into the shell, and the client
+// would reconcile against it: unload plugins the remote lacks (including this
+// switcher) and hot-replace others with revisions that only exist on the remote.
+// Those script tags are not proxied, so they 404 and the page reports
+// "plugins failed to sync". Keep the shell's plugin graph local.
+export const SHELL_OWNED_STREAMS = new Set(['pluginEvents/follow']);
 const HOP_BY_HOP = new Set([
   'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
   'te', 'trailer', 'transfer-encoding', 'upgrade', 'host', 'origin', 'referer',
@@ -374,6 +382,13 @@ export function createHostSwitcher(config, {
       const text = textOf(data);
       try { message = JSON.parse(text); } catch { upstream.send(data); return; }
       if (message?.type === 'open') {
+        if (SHELL_OWNED_STREAMS.has(message.endpoint)) {
+          // Answer locally with an empty open so the client sees a live stream
+          // that never rewrites its plugin graph.
+          streams.set(message.streamId, { endpoint: message.endpoint, shellOwned: true, preservedTaskCalls: new Set() });
+          downstream.send(JSON.stringify({ type: 'open', streamId: message.streamId, ok: true }));
+          return;
+        }
         streams.set(message.streamId, { endpoint: message.endpoint, preservedTaskCalls: new Set() });
         if (message.endpoint === 'session/follow') {
           message = { ...message, payload: rewriteFollowOpenPayload(message.payload, slimConfig) };
@@ -398,6 +413,7 @@ export function createHostSwitcher(config, {
         const text = textOf(data);
         try { message = JSON.parse(text); } catch { downstream.send(data); return; }
         const stream = streams.get(message.streamId);
+        if (stream?.shellOwned) return;
         if (message?.type === 'item' && stream?.endpoint === 'session/follow') {
           message = { ...message, value: slimFollowFrame(message.value, slimConfig) };
         } else if (message?.type === 'item' && stream?.endpoint === 'session/observeEvent'

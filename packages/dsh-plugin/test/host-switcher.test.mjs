@@ -15,6 +15,7 @@ import {
   isDataPath,
   publicDevice,
   resolveHostSwitcherConfig,
+  SHELL_OWNED_STREAMS,
   upstreamTarget,
 } from '../src/host-switcher.js';
 import { endpoint } from './helpers.mjs';
@@ -76,6 +77,16 @@ test('maps proxy paths and classifies DSH data paths', () => {
   for (const path of ['/assets/app.js', '/__dreammate/hosts', '/plugins/x/client.js']) {
     assert.equal(isDataPath(path), false, path);
   }
+});
+
+test('the shell keeps its own plugin graph instead of adopting the remote one', () => {
+  // HTML and every /plugins bundle come from the local Host. If a remote
+  // pluginEvents/follow reached the client, ClientEntries.reconcile() would
+  // unload plugins the remote lacks (the switcher itself) and hot-replace others
+  // with remote-only revisions — those script tags are not proxied, so they 404.
+  assert.equal(SHELL_OWNED_STREAMS.has('pluginEvents/follow'), true);
+  assert.equal(SHELL_OWNED_STREAMS.has('session/follow'), false);
+  assert.equal(SHELL_OWNED_STREAMS.has('session/observeEvent'), false);
 });
 
 test('boot patch redirects first-load HTTP and WebSocket traffic only in remote mode', () => {
