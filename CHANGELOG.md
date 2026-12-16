@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.26.1 — 2026-12-16
+
+- Fix Host Switcher remote client-module sync failures (`bundle script plugins/??.../client.js failed to load`) and disappearing sidebar switcher dropdown when switching to hosts with different plugin sets or revisions (e.g. ARM `iclaw` nodes):
+  - Keep shell-owned streams (`pluginEvents/follow`) isolated on `/api/remote.mux` without emitting any non-protocol server `open` frame (which would otherwise trigger `4002` socket closure), and absorb client `cancel`/`end` frames cleanly.
+  - Decouple `HostSwitcherFooter` (`sidebar.footer.action`) in `vendor/dsh/client.js` from `remote` / `remote.dreammateRowConfig` by mounting row-config panels inside an independent child plugin injecting `['remote']`, so the switcher dropdown stays permanently visible regardless of the remote host's installed bundles.
+- Centralize all web/remote slimming and compression into `yima-shared-loopback.mjs` and decouple `dreammate-host-switcher` from payload trimming:
+  - `yima-shared-loopback` now applies the same `slim` window, event/frame trimming (`transformMuxFrame`), WS deflate level 6, heartbeat, and HTTP route slimming (`/api/session/page`, `/api/session/events`, `/api/session/list`, `/api/commands/list` with per-device cache isolation) to both local paths and `/__dreammate/proxy/<deviceId>/*` Host Switcher paths.
+  - `host-switcher.js` is now strictly responsible for host selection, upstream auth proxy, and `SHELL_OWNED_STREAMS` isolation.
+
 ## 0.26.0 — 2026-12-15
 
 - Make remote/mobile slimming gentler for task workflows: preserve `exit_plan_mode`, `todo_write`, goal, task, plan, and schedule tool arguments/results while still trimming bulky ordinary tool payloads. Host Switcher now applies the same preservation to live `session/observeEvent` streams.

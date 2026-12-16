@@ -82,5 +82,7 @@ test('the browser client bundle registers its factory on every execution', () =>
   assert.deepEqual(registered.map(entry => entry.id),
     ['@1agents/dreammate-node', '@1agents/dreammate-node']);
   const module = registered[0].factory(() => ({}));
-  assert.deepEqual([...module.inject], ['slots', 'locale', 'remote']);
+  // Top-level inject stays free of `remote` so HostSwitcherFooter always mounts
+  // even when switching to a remote Host whose api-remotes or row-config RPC is absent.
+  assert.deepEqual([...module.inject], ['slots', 'locale']);
 });
