@@ -44,9 +44,13 @@ export { startMcpHttpServer, type McpHttpOptions, type McpHttpEndpoint } from '.
 export {
   ACCESS_CONTROL_PORT,
   createAccessControl,
+  getAccessControlAuthStore,
   startAccessControl,
   type AccessControlOptions,
 } from './access-server.js';
+export * from './auth-types.js';
+export * from './auth-store.js';
+export * from './auth-policy.js';
 export {
   decidePublicAccess,
   readAccessState,
