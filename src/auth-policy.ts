@@ -12,6 +12,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  isSkillVisibilityScope,
   matchesAnyScopePattern,
   type AuthMode,
   type AuthErrorCode,
@@ -221,7 +222,8 @@ export function evaluateMethodInvoke(input: EvaluateMethodInvokeInput): PolicyDe
   if (scope.readOnly === true) {
     // fail-closed：只有服务契约显式 readOnly: true 或精确命中 allowedMethods 才放行。
     if (methodReadOnly === true) return allow();
-    if (explicitlyAllowed) return allow();
+    // readOnly 白名单只能精确匹配：通配（`svc:*` / `*`）绝不能放行未标注 readOnly 的写方法。
+    if (scope.allowedMethods?.includes(qualified) === true) return allow();
     return deny(`readOnly 模式：方法 ${qualified} 未声明 readOnly:true 且未命中 allowedMethods`);
   }
   if (scope.allowedMethods !== undefined && scope.allowedMethods.length > 0) {
@@ -255,12 +257,12 @@ export interface EvaluateSkillAccessInput {
   action?: 'search' | 'read' | 'download';
 }
 
-function visibilityOf(skill: SkillAccessTarget): SkillVisibilityScope {
-  if (skill.visibilityScope) return skill.visibilityScope;
+function visibilityOf(skill: SkillAccessTarget): SkillVisibilityScope | undefined {
+  if (skill.visibilityScope !== undefined && isSkillVisibilityScope(skill.visibilityScope)) return skill.visibilityScope;
   if (skill.scope === 'project') return 'project';
   if (skill.scope === 'user') return 'shared';
   if (skill.scope === 'system') return 'global';
-  return 'global';
+  return undefined;
 }
 
 function skillIdOf(skill: SkillAccessTarget): string {
@@ -309,13 +311,18 @@ export function evaluateSkillAccess(input: EvaluateSkillAccessInput): PolicyDeci
     return deny(`Skill ${skillId} 在 deniedSkillIds 黑名单中`);
   }
 
+  // 未知可见域：restricted 必须 fail-closed，绝不能默认当作 'global' 放行。
+  if (visibility === undefined && scope.profile === 'restricted') {
+    return deny(`Skill ${skillId || '(unknown)'} 未声明合法 visibilityScope/scope，按 fail-closed 拒绝`);
+  }
+  const effectiveVisibility: SkillVisibilityScope = visibility ?? 'global';
   const allowedScopes = skillScope.allowedScopes
     ?? (scope.profile === 'trusted-full' ? ['project', 'shared', 'global'] : ['global', 'shared']);
-  if (!allowedScopes.includes(visibility)) {
-    return deny(`Skill 可见域 ${visibility} 不在 allowedScopes 中`);
+  if (!allowedScopes.includes(effectiveVisibility)) {
+    return deny(`Skill 可见域 ${effectiveVisibility} 不在 allowedScopes 中`);
   }
 
-  if (visibility === 'project') {
+  if (effectiveVisibility === 'project') {
     // 始终以可变 scope.skillScope.allowedProjectRoots 为判定权威（不认 claims.projectRoot）。
     const roots = skillScope.allowedProjectRoots ?? [];
     const projectRoot = skill.projectRoot ?? skill.project_root ?? null;
@@ -348,6 +355,47 @@ export function evaluateSkillAccess(input: EvaluateSkillAccessInput): PolicyDeci
   }
   // hintSkillIds 仅用于排序，绝不作为边界判断依据（见 applySkillHints）。
   return allow();
+}
+
+/** 服务附带 Skill（service.skills / metadata.skills）的 Scope 判定：用条目名兜底 skillId。 */
+export function evaluateServiceSkillAccess(
+  scope: TokenScope,
+  name: string,
+  definition: unknown,
+  action: 'search' | 'read' | 'download' = 'search',
+): PolicyDecision {
+  const raw = definition && typeof definition === 'object' && !Array.isArray(definition)
+    ? definition as Record<string, unknown>
+    : {};
+  const skillId = typeof raw.skillId === 'string' && raw.skillId ? raw.skillId : name;
+  return evaluateSkillAccess({
+    scope,
+    skill: { ...raw, skillId, id: skillId } as SkillAccessTarget,
+    action,
+  });
+}
+
+/**
+ * 按 skillScope 裁剪服务附带 Skill 条目（`service.skills` / `metadata.skills`），
+ * 保留原对象形状（数组或 name → descriptor 映射）；未详述 visibilityScope/scope 的条目
+ * 在 restricted 下按 evaluateSkillAccess 的 fail-closed 规则被裁掉。
+ */
+export function filterServiceSkillEntriesForScope(value: unknown, scope: TokenScope): unknown {
+  const keep = (name: string, definition: unknown): boolean =>
+    evaluateServiceSkillAccess(scope, name, definition, 'search').allow;
+  if (Array.isArray(value)) {
+    return value.filter(item => {
+      const name = item && typeof item === 'object' && typeof (item as { name?: unknown }).name === 'string'
+        ? (item as { name: string }).name : '';
+      return name ? keep(name, item) : false;
+    });
+  }
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>).filter(([name, definition]) => keep(name, definition)),
+    );
+  }
+  return value;
 }
 
 /**

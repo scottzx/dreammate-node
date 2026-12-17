@@ -29,7 +29,7 @@ import {
   type AccessState,
 } from './access-control.js';
 import { AuthStore, AuthStoreError } from './auth-store.js';
-import { isAuthMode, isRecord, isTokenType, type AuthMode, type TokenScope, type TokenType } from './auth-types.js';
+import { isAuthMode, isRecord, isTokenType, type AuthMode, type TokenRecord, type TokenScope, type TokenType } from './auth-types.js';
 
 /** 控制面端口。只听回环，不对外。 */
 export const ACCESS_CONTROL_PORT = 36910;
@@ -536,6 +536,40 @@ export function requiresToken(snapshot: AccessSnapshot, clientIp: string, isLoop
   if (trusted(clientIp)) return false;
   if (!snapshot.public_access.enabled) return true;
   return snapshot.public_access.require_token_outside_zones;
+}
+
+/**
+ * Phase B-1 M1：数据面统一 Bearer 中间件的公网准入复核（在 decidePublicAccess 放行之后执行）。
+ *
+ * - 既有 dmk_ 公网兼容：只有同时命中旧公网 token 哈希时才保留 trusted-full 兼容；伪造 dmk_ 一律拒绝；
+ * - 其余任何已呈现 Bearer（dmc_/dms_/dmt_/dmi_/非法格式）：交给 Phase B verifyDataToken
+ *   做精确 TOKEN_* 判定（含公网访问已关闭时的 403 也按既有栅栏由外层处理），绝不回流到 legacy-unauth。
+ *
+ * `verifyLoginToken` 返回 null 表示不是登录/数据面 Token；返回 `{ ok:false }` 表示应拒绝并回报精确错误码。
+ */
+export type PhaseBCredentialDecision =
+  | { kind: 'public-legacy' }
+  | { kind: 'token'; record: TokenRecord; errorCode?: undefined }
+  | { kind: 'deny'; errorCode: 'TOKEN_INVALID' | 'TOKEN_EXPIRED' | 'TOKEN_REVOKED'; reason: string; matchedRecord?: TokenRecord }
+  | null;
+
+export function evaluatePhaseBPresentedCredential(
+  presented: string | undefined,
+  publicLegacyAuthorized: boolean,
+  verifyLoginToken: (credential: string) => { ok: true; record: TokenRecord } | { ok: false; errorCode: 'TOKEN_INVALID' | 'TOKEN_EXPIRED' | 'TOKEN_REVOKED'; reason: string; matchedRecord?: TokenRecord },
+): PhaseBCredentialDecision {
+  if (!presented) return null;
+  if (presented.startsWith('dmk_')) {
+    return publicLegacyAuthorized ? { kind: 'public-legacy' } : { kind: 'deny', errorCode: 'TOKEN_INVALID', reason: 'dmk_ 不是有效的公网兼容 token' };
+  }
+  const verified = verifyLoginToken(presented);
+  if (!verified.ok) {
+    return {
+      kind: 'deny', errorCode: verified.errorCode, reason: verified.reason,
+      ...(verified.matchedRecord ? { matchedRecord: verified.matchedRecord } : {}),
+    };
+  }
+  return { kind: 'token', record: verified.record };
 }
 
 export { defaultAccessState, readAccessState, verifyToken };

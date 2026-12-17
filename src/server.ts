@@ -24,18 +24,21 @@ import { registeredSkillProvider, requiresLocalMethod, SkillProviderError } from
 import { deviceInfo, DEVICE_INFO_PROTOCOL } from './device-info.js';
 import { parseTrustedProxyIps, resolveRequestOrigin, type RequestOrigin } from './request-origin.js';
 import { accessStatePath, decidePublicAccess, readAccessState, verifyToken } from './access-control.js';
+import { evaluatePhaseBPresentedCredential } from './access-server.js';
 import { AuthStore } from './auth-store.js';
 import {
   evaluateMethodInvoke,
   evaluateNodeAccess,
   evaluateServiceAccess,
   evaluateSkillAccess,
+  filterServiceSkillEntriesForScope,
   generateTraceId,
   isMethodDescriptorReadOnly,
   resolveTraceId,
   type AuthContext,
   type SkillAccessTarget,
 } from './auth-policy.js';
+import type { VerifyDataTokenResult } from './auth-store.js';
 import {
   isValidTraceId,
   type AuthErrorCode,
@@ -487,8 +490,14 @@ function authAuditFields(context: AuthContext | null | undefined): AuditEventInp
   };
 }
 
-/** 按 Scope 裁剪数据面服务/方法列表（readOnly 下只保留可调用方法）。 */
-function scopeFilterService<T extends { id: string; methods?: Record<string, MethodDescriptor>; capabilities?: string[] }>(
+/** 按 Scope 裁剪数据面服务/方法列表（readOnly 下只保留可调用方法；附带 Skill 同样按 skillScope 裁剪）。 */
+function scopeFilterService<T extends {
+  id: string;
+  methods?: Record<string, MethodDescriptor>;
+  capabilities?: string[];
+  skills?: unknown;
+  metadata?: Record<string, unknown>;
+}>(
   service: T,
   scope: TokenScope,
 ): T | undefined {
@@ -504,7 +513,15 @@ function scopeFilterService<T extends { id: string; methods?: Record<string, Met
     scope, serviceId: service.id, method: name, node: 'localhost',
     methodReadOnly: isMethodDescriptorReadOnly(service.methods?.[name]),
   }).allow);
-  return { ...service, methods, ...(service.capabilities !== undefined ? { capabilities } : {}) };
+  let filtered: T = { ...service, methods, ...(service.capabilities !== undefined ? { capabilities } : {}) };
+  if (service.skills !== undefined) {
+    filtered = { ...filtered, skills: filterServiceSkillEntriesForScope(service.skills, scope) };
+  }
+  const metadata = service.metadata;
+  if (metadata && typeof metadata === 'object' && metadata.skills !== undefined) {
+    filtered = { ...filtered, metadata: { ...metadata, skills: filterServiceSkillEntriesForScope(metadata.skills, scope) } };
+  }
+  return filtered;
 }
 
 async function executeViaHttp(
@@ -679,20 +696,31 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
             snapshot = undefined;
           }
           if (snapshot) {
-            const decision = decidePublicAccess({
-              isLoopback: local,
-              clientIp: origin.clientIp,
-              snapshot,
-              token: presented,
-            });
-            if (!decision.allow) {
-              if (decision.status === 401) res.setHeader('www-authenticate', 'Bearer');
-              return json(res, decision.status ?? 403, { error: decision.error ?? '公网访问被拒绝' });
+            // Phase B 外部客户端 dmc_（clientKind === 'external'）：公网访问开关开启时由
+            // 后续 Phase B 统一鉴权判定，不能被旧的 dmk_ 公网 token 检查抢先 401 拒绝。
+            let phaseBExternal = false;
+            if (!local && !snapshot.corrupt && snapshot.public_access.enabled && presented) {
+              const candidate = authStore?.verifyDataToken(presented);
+              phaseBExternal = Boolean(candidate && candidate.ok && candidate.record.claims.clientKind === 'external');
             }
-            if (!snapshot.corrupt && snapshot.public_access.enabled
-              && presented && verifyToken(presented, snapshot.public_access.token_hash)) {
+            if (phaseBExternal) {
               authorized = true;
-              publicLegacyAuthorized = true;
+            } else {
+              const decision = decidePublicAccess({
+                isLoopback: local,
+                clientIp: origin.clientIp,
+                snapshot,
+                token: presented,
+              });
+              if (!decision.allow) {
+                if (decision.status === 401) res.setHeader('www-authenticate', 'Bearer');
+                return json(res, decision.status ?? 403, { error: decision.error ?? '公网访问被拒绝' });
+              }
+              if (!snapshot.corrupt && snapshot.public_access.enabled
+                && presented && verifyToken(presented, snapshot.public_access.token_hash)) {
+                authorized = true;
+                publicLegacyAuthorized = true;
+              }
             }
           }
         }
@@ -702,29 +730,49 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
         const authMode: AuthMode = authStore ? authStore.getMode() : 'audit';
         let authContext: AuthContext | undefined;
         if (authStore && pathname !== '/health') {
+          // tokens.json 损坏时绝不当空状态、绝不降级：数据面一律 fail-closed（401 TOKEN_INVALID）。
+          const corruption = authStore.getTokensCorruption();
+          if (corruption.corrupt) {
+            return sendAuthError(res, 'TOKEN_INVALID', corruption.reason ?? 'tokens.json 已损坏，已 fail-closed', pathname === MCP_HTTP_PATH);
+          }
           const transport = pathname === MCP_HTTP_PATH ? 'mcp-http' : 'http';
           const rawTraceHeader = req.headers['x-dreammate-trace-id'];
           const headerTraceId = typeof rawTraceHeader === 'string' ? rawTraceHeader : null;
           const traceFromHeader = headerTraceId && isValidTraceId(headerTraceId) ? headerTraceId : undefined;
-          if (presented && presented.startsWith('dmk_') && publicLegacyAuthorized) {
+          // M1：只要携带已呈现的 Bearer，先按有效性判定：有效 dmk_（仅 publicLegacyAuthorized=true）
+          // 才走公网兼容；其余任何凭据（伪造 dmk_ / 非法 / 过期 / 吊销 / 错用 dmi_ / dmc_）都进 verifyDataToken。
+          const credential = evaluatePhaseBPresentedCredential(presented, publicLegacyAuthorized, candidate =>
+            authStore.verifyDataToken(candidate) as Exclude<VerifyDataTokenResult, { ok: true }> | Extract<VerifyDataTokenResult, { ok: true }>);
+          if (credential?.kind === 'public-legacy') {
             // 既有 dmk_ 公网兼容（等价 public-legacy / trusted-full），不得被 TOKEN_INVALID 误杀。
             authContext = {
               record: null, scope: { profile: 'trusted-full' },
               traceId: traceFromHeader ?? generateTraceId(), traceOverrideIgnored: false,
               authMode, transport, kind: 'public-legacy',
             };
-          } else if (presented && !presented.startsWith('dmk_')) {
-            const verified = authStore.verifyDataToken(presented);
-            if (!verified.ok) {
-              emitAudit({
-                event: 'auth_denied', decision: 'deny', denyReason: verified.errorCode,
-                authMode, transport, traceId: headerTraceId ?? null, tool: null,
-              });
-              return sendAuthError(res, verified.errorCode, verified.reason, pathname === MCP_HTTP_PATH);
-            }
-            const resolved = resolveTraceId(verified.record, headerTraceId);
+          } else if (credential?.kind === 'deny') {
+            const matched = credential.matchedRecord;
+            emitAudit({
+              event: 'auth_denied', decision: 'deny', denyReason: credential.errorCode,
+              authMode, transport, traceId: headerTraceId ?? null, tool: null,
+              ...(matched ? {
+                jti: matched.jti,
+                tokenType: matched.tokenType,
+                clientId: matched.claims.clientId ?? null,
+                sessionId: matched.claims.sessionId ?? null,
+                originSessionId: matched.claims.originSessionId ?? null,
+                jobId: matched.claims.jobId ?? null,
+                attemptId: matched.claims.attemptId ?? null,
+                roleId: matched.claims.roleId ?? null,
+                roleLayer: matched.claims.roleLayer ?? null,
+              } : {}),
+            });
+            return sendAuthError(res, credential.errorCode, credential.reason, pathname === MCP_HTTP_PATH);
+          } else if (credential?.kind === 'token') {
+            const record = credential.record;
+            const resolved = resolveTraceId(record, headerTraceId);
             authContext = {
-              record: verified.record, scope: verified.record.scope,
+              record, scope: record.scope,
               traceId: resolved.traceId, traceOverrideIgnored: resolved.traceOverrideIgnored,
               authMode, transport, token: presented, kind: 'token',
             };
@@ -785,6 +833,9 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
         }
 
         if (req.method === 'GET' && pathname === '/manifest') {
+          if (scope && !evaluateNodeAccess(scope, 'localhost').allow) {
+            return scopeDenied('节点 localhost 不在 allowedNodes 白名单');
+          }
           const host = identity.dnsName ?? identity.name;
           let manifestServices = registry.toServices(host, identity.ipv4).filter(service => canAccessService(service.id));
           if (scope) {
@@ -879,6 +930,9 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
         }
 
         if (req.method === 'GET' && pathname === '/skills') {
+          if (scope && !evaluateNodeAccess(scope, 'localhost').allow) {
+            return scopeDenied('节点 localhost 不在 allowedNodes 白名单');
+          }
           const limit = Number(url.searchParams.get('limit') ?? 100);
           const offset = Number(url.searchParams.get('offset') ?? 0);
           if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200 || !Number.isSafeInteger(offset) || offset < 0 || offset > 1_000_000) {
@@ -900,6 +954,9 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
 
         const readSkill = /^\/skills\/([^/]+)$/.exec(pathname);
         if (req.method === 'GET' && readSkill) {
+          if (scope && !evaluateNodeAccess(scope, 'localhost').allow) {
+            return scopeDenied('节点 localhost 不在 allowedNodes 白名单');
+          }
           const revision = url.searchParams.get('revision') ?? '';
           const resource = url.searchParams.get('resource') ?? undefined;
           if (!/^[a-f0-9]{64}$/.test(revision)) return json(res, 400, { error: 'A 64-character lowercase SHA256 skill revision is required' });
@@ -981,6 +1038,9 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
 
         const getSkillArchive = /^\/services\/([^/]+)\/skills\/([^/]+)\/archive$/.exec(pathname);
         if (req.method === 'GET' && getSkillArchive) {
+          if (scope && !evaluateNodeAccess(scope, 'localhost').allow) {
+            return scopeDenied('节点 localhost 不在 allowedNodes 白名单');
+          }
           const serviceId = decodeURIComponent(getSkillArchive[1]!);
           const skillName = decodeURIComponent(getSkillArchive[2]!);
           const service = registry.get(serviceId);
@@ -1021,13 +1081,16 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
         const embedService = /^\/services\/([^/]+)\/embed$/.exec(pathname);
         if (req.method === 'POST' && embedService) {
           const id = decodeURIComponent(embedService[1]!);
+          const service = registry.get(id);
+          if (!service) return json(res, 404, { error: `no such service: ${id}` });
           if (scope) {
-            const embedDecision = evaluateServiceAccess({ scope, serviceId: id, node: 'localhost', action: 'list' });
+            // 完整方法与 readOnly 硬鉴权（不能只做服务级检查；embed 不享受 readOnly 豁免）。
+            const embedDecision = evaluateMethodInvoke({
+              scope, serviceId: service.id, method: 'embed', node: 'localhost', methodReadOnly: false,
+            });
             if (!embedDecision.allow) return scopeDenied(embedDecision.reason);
           }
-          const service = registry.get(id);
-          return service ? proxyEmbedding(req, res, service, () => Boolean(registry.get(id)) && canAccessService(id))
-            : json(res, 404, { error: `no such service: ${id}` });
+          return proxyEmbedding(req, res, service, () => Boolean(registry.get(id)) && canAccessService(id));
         }
 
         const getMethod = /^\/services\/([^/]+)\/methods\/([^/]+)$/.exec(pathname);
@@ -1035,11 +1098,16 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
           const id = decodeURIComponent(getMethod[1]!);
           if (!mcpSources.owns(id)) return json(res, 404, { error: 'no such managed MCP source' });
           const methodName = decodeURIComponent(getMethod[2]!);
+          const described = await mcpSources.describe(id, methodName);
           if (scope) {
-            const methodDecision = evaluateMethodInvoke({ scope, serviceId: id, method: methodName, node: 'localhost' });
+            const descriptor = described?.details ?? registry.get(id)?.methods?.[methodName];
+            const methodDecision = evaluateMethodInvoke({
+              scope, serviceId: id, method: methodName, node: 'localhost',
+              methodReadOnly: isMethodDescriptorReadOnly(descriptor),
+            });
             if (!methodDecision.allow) return scopeDenied(methodDecision.reason);
           }
-          return json(res, 200, await mcpSources.describe(id, methodName));
+          return json(res, 200, described);
         }
 
         const getSingle = /^\/services\/([^/]+)$/.exec(pathname);
@@ -1123,7 +1191,17 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
           }
           const raw = await readBody(req);
           const payload = raw ? JSON.parse(raw) : {};
-          const invocation = { method: capability, capability, ...payload };
+          if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+            return json(res, 400, { error: 'capability invoke body must be a JSON object' });
+          }
+          const body = payload as Record<string, unknown>;
+          for (const field of ['method', 'capability'] as const) {
+            if (body[field] !== undefined && body[field] !== capability) {
+              return json(res, 400, { error_code: 'INVALID_ARGUMENT', error: `request body ${field} does not match the capability in the URL` });
+            }
+          }
+          // 鉴权目标与执行目标必须一致：URL 的 capability 放在 payload 之后锁定，禁止 body 覆盖。
+          const invocation = { ...body, method: capability, capability };
           if (!registry.get(target.id) || !canAccessService(target.id)) return json(res, 404, { error: 'no active service found for capability/method' });
           auditServiceId = target.id;
           auditMethod = capability;
