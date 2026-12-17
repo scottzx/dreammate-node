@@ -53,6 +53,18 @@ export * from './auth-store.js';
 export * from './auth-policy.js';
 export { DEFAULT_AGENT_DENIED_METHODS } from './auth-policy.js';
 export {
+  AUTH_USAGE,
+  runAuthCli,
+  syncClients,
+  resolveAutoAuthToken,
+  normalizeAuthControlUrl,
+  resolveIssuerToken,
+  type SyncClientName,
+  type SyncClientOutcome,
+  type SyncClientsResult,
+} from './auth-cli.js';
+export { startDreammateNodeDaemon, type StartDaemonOptions } from './cli.js';
+export {
   decidePublicAccess,
   readAccessState,
   writeAccessState,

@@ -1,6 +1,9 @@
+import fs from 'node:fs';
 import { isIP } from 'node:net';
+import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { cliError } from './cli-process.js';
+import { defaultAuthDir } from './auth-store.js';
 
 export const ACCESS_USAGE = `dreammate-node access — 管理本机的公网访问开关
 
@@ -19,6 +22,7 @@ export const ACCESS_USAGE = `dreammate-node access — 管理本机的公网访�
 
 const OPTIONS = {
   agent: { type: 'string' }, 'timeout-ms': { type: 'string' },
+  'auth-dir': { type: 'string' }, 'issuer-token-file': { type: 'string' },
   list: { type: 'boolean' }, set: { type: 'string' },
   help: { type: 'boolean', short: 'h' },
 } as const;
@@ -39,9 +43,32 @@ function localAgentUrl(value: string): string {
   return url.origin;
 }
 
+/**
+ * Phase B-1 §4：:36910 控制面（含既有 /access* 路由）统一强制 dmi_ 硬鉴权。
+ * 与 `dreammate-node auth` 相同口径：DREAMMATE_ISSUER_TOKEN 优先，否则 <authDir>/issuer.token。
+ */
+function accessIssuerToken(values: Record<string, unknown>): string | undefined {
+  const explicitFile = values['issuer-token-file'] as string | undefined;
+  if (explicitFile !== undefined) {
+    try {
+      const value = fs.readFileSync(explicitFile, 'utf8').trim();
+      if (value) return value;
+    } catch { /* fall through to env/default */ }
+  }
+  const fromEnv = process.env.DREAMMATE_ISSUER_TOKEN?.trim();
+  if (fromEnv) return fromEnv;
+  const authDir = (values['auth-dir'] as string | undefined) ?? process.env.DREAMMATE_AUTH_DIR?.trim() ?? defaultAuthDir();
+  const file = path.join(authDir, 'issuer.token');
+  try {
+    const value = fs.readFileSync(file, 'utf8').trim();
+    return value || undefined;
+  } catch { return undefined; }
+}
+
 /** One-shot access control. argv starts with the subcommand, after `access`. */
 export async function runAccessCli(argv: string[]): Promise<number> {
   let request: { url: string; method: string; body?: string } | undefined;
+  let issuerToken: string | undefined;
   let timeoutMs = 30_000;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const controller = new AbortController();
@@ -56,7 +83,9 @@ export async function runAccessCli(argv: string[]): Promise<number> {
     const commands = ['status', 'enable', 'disable', 'rotate', 'show-token', 'forget-token', 'zones'];
     if (!commands.includes(command!)) throw new Error('access 子命令必须是 status、enable、disable、rotate、show-token、forget-token 或 zones');
     if (positionals.length !== 1) throw new Error('access 子命令参数数量无效');
-    const allowed = command === 'zones' ? ['agent', 'timeout-ms', 'list', 'set'] : ['agent', 'timeout-ms'];
+    const allowed = command === 'zones'
+      ? ['agent', 'timeout-ms', 'auth-dir', 'issuer-token-file', 'list', 'set']
+      : ['agent', 'timeout-ms', 'auth-dir', 'issuer-token-file'];
     if (Object.keys(values).some(key => !allowed.includes(key))) throw new Error('当前 access 子命令不支持此参数');
     if (command !== 'zones' && (values.list || values.set !== undefined)) {
       throw new Error('--list 和 --set 只属于 zones 子命令');
@@ -69,6 +98,7 @@ export async function runAccessCli(argv: string[]): Promise<number> {
     }
     timer = setTimeout(() => controller.abort(), timeoutMs);
     const agent = localAgentUrl(values.agent ?? (process.env.DREAMMATE_ACCESS_URL?.trim() || 'http://127.0.0.1:36910'));
+    issuerToken = accessIssuerToken(values as unknown as Record<string, unknown>);
     if (command === 'status') request = { url: `${agent}/access`, method: 'GET' };
     else if (command === 'zones') {
       if (values.list === undefined && values.set === undefined) throw new Error('access zones 需要 --list 或 --set');
@@ -89,8 +119,11 @@ export async function runAccessCli(argv: string[]): Promise<number> {
   }
 
   try {
+    const headers: Record<string, string> = {};
+    if (request!.body) headers['content-type'] = 'application/json';
+    if (issuerToken) headers.authorization = `Bearer ${issuerToken}`;
     const response = await fetch(request!.url, { method: request!.method, body: request!.body,
-      headers: request!.body ? { 'content-type': 'application/json' } : undefined,
+      headers: Object.keys(headers).length ? headers : undefined,
       signal: controller.signal, redirect: 'error' });
     let result: unknown;
     try { result = await response.json(); } catch {
