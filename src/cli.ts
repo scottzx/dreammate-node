@@ -7,7 +7,7 @@ import { callDreammateTool, MCP_TOOLS } from './mcp.js';
 import { loadPrivateMcpSources } from './mcp-client-sources.js';
 import { directoryNodeUrl, directoryPath, exportDirectory, findDirectoryNode, gatewayUrl, loadDirectory,
   parseDirectory, saveDirectory, type NodeDirectory } from './node-directory.js';
-import { AuthStore } from './auth-store.js';
+import { AuthStore, defaultAuthDir } from './auth-store.js';
 import { startAccessControl } from './access-server.js';
 import { serveAgent } from './server.js';
 import { resolveAutoAuthToken } from './auth-cli.js';
@@ -271,7 +271,9 @@ export async function runCli(argv: string[]): Promise<number> {
     }
     // Phase B-1 §5.4：一次性 CLI 自动取证（DREAMMATE_MCP_TOKEN → clients/cli.token → 静默申请）。
     const authToken = await resolveAutoAuthToken();
-    const result = await callDreammateTool(tool, args, { agentUrl, nodeDirectory, privateMcpSources, authToken });
+    // Phase B-1 M5：CLI 必须带 authDir —— 本机 authToken 才能被实时重验（吊销 / 过期立即生效）。
+    const authDir = process.env.DREAMMATE_AUTH_DIR?.trim() || defaultAuthDir();
+    const result = await callDreammateTool(tool, args, { agentUrl, nodeDirectory, privateMcpSources, authToken, authDir });
     if (cliIsFinishing()) return 1;
     console.log(JSON.stringify(result, null, 2));
     return result.isError ? 1 : 0;

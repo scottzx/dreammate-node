@@ -30,6 +30,7 @@ import {
   evaluateMethodInvoke,
   evaluateNodeAccess,
   evaluateServiceAccess,
+  evaluateServiceSkillAccess,
   evaluateSkillAccess,
   filterServiceSkillEntriesForScope,
   generateTraceId,
@@ -45,6 +46,7 @@ import {
   type AuthMode,
   type AuditDecision,
   type AuditEventInput,
+  type TokenRecord,
   type TokenScope,
 } from './auth-types.js';
 
@@ -120,6 +122,21 @@ function sendAuthError(res: http.ServerResponse, errorCode: AuthErrorCode, messa
 }
 
 const gzipAsync = promisify(gzip);
+
+/**
+ * S2：公网（可信网段之外）可用的 Phase B 数据面凭据。
+ * - dmc_ 只有 clientKind === 'external' 才是远程凭据；local-cli / local-ide / host 是本机凭据，
+ *   不允许从公网使用（既有语义保持不变）。
+ * - dms_ / dmt_ 是会话 / 任务令牌，本就服务于远端 Agent。
+ * 过期 / 已吊销的记录同样按本函数判定：它们必须进入 Phase B 统一鉴权分支，
+ * 才能拿到精确的 401 与完整身份审计，而不是被旧公网门提前拦成模糊 401。
+ */
+function isRemotePhaseBCredential(record: TokenRecord | undefined): boolean {
+  if (!record) return false;
+  if (record.tokenType === 'session' || record.tokenType === 'task') return true;
+  return record.tokenType === 'client' && record.claims.clientKind === 'external';
+}
+
 /** Large vectors and skill catalogs negotiate compression with the same JSON schema. */
 async function compressedJson(req: http.IncomingMessage, res: http.ServerResponse, body: unknown) {
   const compact = Buffer.from(JSON.stringify(body));
@@ -518,8 +535,19 @@ function scopeFilterService<T extends {
     filtered = { ...filtered, skills: filterServiceSkillEntriesForScope(service.skills, scope) };
   }
   const metadata = service.metadata;
-  if (metadata && typeof metadata === 'object' && metadata.skills !== undefined) {
-    filtered = { ...filtered, metadata: { ...metadata, skills: filterServiceSkillEntriesForScope(metadata.skills, scope) } };
+  if (metadata && typeof metadata === 'object') {
+    const nextMetadata: Record<string, unknown> = { ...metadata };
+    if (metadata.skills !== undefined) {
+      nextMetadata.skills = filterServiceSkillEntriesForScope(metadata.skills, scope);
+    }
+    // M8：metadata.remote_skill 与 service.skills / metadata.skills 同权判定，
+    // 受限 Token 不允许时直接删除（/services、/services/:id、/manifest 都不泄露）。
+    if (metadata.remote_skill !== undefined && metadata.remote_skill !== null) {
+      const remote = metadata.remote_skill as Record<string, unknown>;
+      const name = typeof remote.name === 'string' && remote.name ? remote.name : 'default';
+      if (!evaluateServiceSkillAccess(scope, name, remote, 'search').allow) delete nextMetadata.remote_skill;
+    }
+    filtered = { ...filtered, metadata: nextMetadata };
   }
   return filtered;
 }
@@ -696,12 +724,16 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
             snapshot = undefined;
           }
           if (snapshot) {
-            // Phase B 外部客户端 dmc_（clientKind === 'external'）：公网访问开关开启时由
-            // 后续 Phase B 统一鉴权判定，不能被旧的 dmk_ 公网 token 检查抢先 401 拒绝。
+            // Phase B 外部凭据（dmc_ clientKind==='external'、dms_、dmt_）：公网访问开关开启时
+            // 一律交给后续 Phase B 统一鉴权判定，不能被旧的 dmk_ 公网 token 检查抢先拒绝。
+            // S2：过期 / 已吊销的外部凭据也必须进入这条分支 —— 返回精确的 401
+            // TOKEN_EXPIRED / TOKEN_REVOKED，并在审计里落下完整的 jti/clientId/sessionId/jobId/attemptId。
             let phaseBExternal = false;
             if (!local && !snapshot.corrupt && snapshot.public_access.enabled && presented) {
               const candidate = authStore?.verifyDataToken(presented);
-              phaseBExternal = Boolean(candidate && candidate.ok && candidate.record.claims.clientKind === 'external');
+              // 有效凭据取 record；过期 / 已吊销取 matchedRecord（两者都是「本机签发的凭据」）。
+              const record = candidate?.ok ? candidate.record : candidate?.matchedRecord;
+              phaseBExternal = isRemotePhaseBCredential(record);
             }
             if (phaseBExternal) {
               authorized = true;

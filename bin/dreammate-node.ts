@@ -140,12 +140,16 @@ try {
       const transport = values.transport ?? 'stdio';
       if (transport === 'stdio') {
         const { runMcpServer } = await import('../src/mcp.js');
+        const { defaultAuthDir } = await import('../src/auth-store.js');
         const agentUrl = values.agent ?? `http://127.0.0.1:${values.port ?? port}`;
         const envExpose = process.env.DREAMMATE_EXPOSE_ACCESS_CONTROL?.trim().toLowerCase();
         const exposeAccessControl = values['no-access-control'] || envExpose === '0' || envExpose === 'false'
           ? false
           : undefined;
-        await runMcpServer({ agentUrl, mcpConfig: values['mcp-config'], exposeAccessControl });
+        // Phase B-1 M5：stdio 入口必须带 authDir —— 长驻进程才能按请求实时重验 authToken
+        // （启动后的吊销 / 过期 / 热改 Scope 立即生效）。
+        const authDir = process.env.DREAMMATE_AUTH_DIR?.trim() || defaultAuthDir();
+        await runMcpServer({ agentUrl, mcpConfig: values['mcp-config'], exposeAccessControl, authDir });
       } else if (transport === 'http') {
         const { startMcpHttpServer } = await import('../src/mcp-http.js');
         const apiKey = values['api-key'] ?? process.env.DREAMMATE_MCP_API_KEY ?? '';

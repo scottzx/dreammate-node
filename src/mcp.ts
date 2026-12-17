@@ -25,7 +25,7 @@ import {
 import { DEFAULT_PORTS } from '@1agents/dreammate-network';
 import type { RegisteredService, MethodDescriptor } from './registry.js';
 import type { NetworkNode } from './identity.js';
-import { directoryNodeUrl, findDirectoryNode, type NodeDirectory } from './node-directory.js';
+import { directoryNodeUrl, findDirectoryNode, type DirectoryNode, type NodeDirectory } from './node-directory.js';
 import { installSkillPackage, listSkillArchive } from './skills.js';
 import { withRequestTimeout } from './request-timeout.js';
 import { pageResponse, parsePageOptions } from './tool-search.js';
@@ -43,6 +43,7 @@ import {
   evaluateMethodInvoke,
   evaluateNodeAccess,
   evaluateServiceAccess,
+  evaluateServiceSkillAccess,
   evaluateSkillAccess,
   filterServiceSkillEntriesForScope,
   isMethodDescriptorReadOnly,
@@ -50,8 +51,8 @@ import {
   resolveTraceId,
   type AuthContext,
 } from './auth-policy.js';
-import { AuthStore } from './auth-store.js';
-import type { TokenScope } from './auth-types.js';
+import { AuthStore, defaultAuthDir } from './auth-store.js';
+import { isValidTokenFormat, type TokenScope } from './auth-types.js';
 
 // Follow the handler generation during SIGHUP reloads so a resident client does
 // not retain the old search deadlines through Node's dependency module cache.
@@ -95,34 +96,88 @@ export interface McpOptions {
   authTokenError?: { errorCode: 'TOKEN_INVALID' | 'TOKEN_EXPIRED' | 'TOKEN_REVOKED'; reason: string };
 }
 
+/** 运行时鉴权用的本机 AuthStore 缓存（按认证根目录复用；Token 记录每次都从磁盘重读）。 */
+const RUNTIME_AUTH_STORES = new Map<string, AuthStore>();
+
+function runtimeAuthStore(options: McpOptions): AuthStore {
+  if (options.authStore) return options.authStore;
+  const authDir = options.authDir ?? defaultAuthDir();
+  const cached = RUNTIME_AUTH_STORES.get(authDir);
+  if (cached) return cached;
+  const store = new AuthStore({ authDir });
+  RUNTIME_AUTH_STORES.set(authDir, store);
+  return store;
+}
+
 /**
- * Phase B-1 M5：stdio / CLI 模式只有 authToken、没有注入 authContext 时，
- * 用本地 authStore/authDir 验证它并构造正式 AuthContext（record + traceId），
- * 让 tools/list、search_tools、list_services、inspect、invoke（含 @client）都受 TokenScope 硬鉴权。
- * 验证失败则留 `authTokenError`，由调用入口 fail-closed 返回明确 TOKEN_* 错误。
+ * Phase B-1 M5：stdio / CLI 模式的运行时鉴权解析（每次请求都重算）。
+ *
+ * - 传了 authToken：每次 tools/list 与 tools/call 都用本机 AuthStore 重新验证它，
+ *   长驻 stdio 进程启动之后的吊销 / 过期 / 热改 Scope 立即生效（不再沿用启动时的快照）。
+ * - 只传了静态 authContext（HTTP/DSH 入口按请求注入）：直接使用，不做二次判定。
+ *
+ * 判定权威：本机 AuthStore 只对本机签发的 Token 有话语权。
+ * - 命中本机签发记录 → 过期 / 已吊销一律 fail-closed（TOKEN_EXPIRED / TOKEN_REVOKED）。
+ * - 形态非法 → fail-closed（TOKEN_INVALID）：它不可能是任何网关的合法凭据。
+ * - 本机不认识的合法形态 Token（例如 DREAMMATE_MCP_TOKEN 指向别处网关）→ 不越权臆断，
+ *   交由目标网关按自己的鉴权判定。
  */
-function resolveStdioAuthContext(options: McpOptions): McpOptions {
-  if (options.authContext || options.authTokenError || !options.authToken) return options;
-  if (!options.authStore && !options.authDir) return options;
-  const store = options.authStore ?? new AuthStore({ authDir: options.authDir });
-  const verified = store.verifyDataToken(options.authToken);
-  if (!verified.ok) {
-    return { ...options, authTokenError: { errorCode: verified.errorCode, reason: verified.reason } };
+function resolveRuntimeAuth(options: McpOptions): McpOptions {
+  if (options.authTokenError) return options;
+  if (!options.authToken) return options;
+  const store = runtimeAuthStore(options);
+  let verified: ReturnType<AuthStore['verifyDataToken']>;
+  try { verified = store.verifyDataToken(options.authToken); }
+  catch (error) {
+    return {
+      ...options,
+      authContext: undefined,
+      authTokenError: { errorCode: 'TOKEN_INVALID', reason: `Token 校验失败: ${error instanceof Error ? error.message : String(error)}` },
+    };
   }
-  const resolved = resolveTraceId(verified.record, undefined);
-  return {
-    ...options,
-    authContext: {
-      record: verified.record,
-      scope: verified.record.scope,
-      traceId: resolved.traceId,
-      traceOverrideIgnored: resolved.traceOverrideIgnored,
-      authMode: store.getMode(),
-      transport: 'stdio',
-      token: options.authToken,
-      kind: 'token',
-    },
-  };
+  if (verified.ok) {
+    const resolved = resolveTraceId(verified.record, undefined);
+    return {
+      ...options,
+      authContext: {
+        record: verified.record,
+        scope: verified.record.scope,
+        traceId: resolved.traceId,
+        traceOverrideIgnored: resolved.traceOverrideIgnored,
+        authMode: store.getMode(),
+        transport: 'stdio',
+        token: options.authToken,
+        kind: 'token',
+      },
+      authTokenError: undefined,
+    };
+  }
+  if (verified.matchedRecord) {
+    // 本机签发的 Token 已过期 / 已吊销：一律 fail-closed，并把身份留给审计链。
+    return { ...options, authContext: undefined, authTokenError: { errorCode: verified.errorCode, reason: verified.reason } };
+  }
+  if (!isValidTokenFormat(options.authToken)) {
+    return { ...options, authContext: undefined, authTokenError: { errorCode: 'TOKEN_INVALID', reason: verified.reason } };
+  }
+  if (isLocalTokenAuthority(store, options)) {
+    // 本机就是签发方：它不认识的凭据一律按非法处理，绝不静默放行。
+    return { ...options, authContext: undefined, authTokenError: { errorCode: 'TOKEN_INVALID', reason: verified.reason } };
+  }
+  // 本机不认识的合法形态 Token：本地不臆断，交给目标网关判定。
+  return { ...options, authContext: undefined, authTokenError: undefined };
+}
+
+/**
+ * 本机是否是这个 Token 的签发方：
+ * - 显式注入的 AuthStore 一定是签发方（调用方亲手把签发记录交给本进程）。
+ * - 显式给出的认证根目录只有在确有签发记录时才算签发方（空目录不冤枉任何凭据）。
+ * - 隐式默认目录只作「认不认识」的参考，绝不据此判定别人的凭据非法。
+ */
+function isLocalTokenAuthority(store: AuthStore, options: McpOptions): boolean {
+  if (options.authStore) return true;
+  if (!options.authDir) return false;
+  try { return store.listTokens({ includeRevoked: true }).length > 0; }
+  catch { return true; }
 }
 
 const DEFAULT_AGENT_URL = `http://127.0.0.1:${DEFAULT_PORTS['node-agent']}`;
@@ -255,13 +310,45 @@ function extractSkillsMap(service: RegisteredService): Record<string, unknown> {
   return result;
 }
 
+/** 本机节点别名：allowedNodes 里只出现这些别名时，Scope 只能触达本机。 */
+const LOCAL_NODE_ALIASES = new Set(['localhost', '127.0.0.1', '::1', 'local']);
+
+/**
+ * Phase B-1 M6：Scope 的 allowedNodes 判定权威在「任何网络 I/O 之前」。
+ * allowedNodes 只有本机别名（没有通配 `*`，也没有别的远端节点）时，
+ * 连远端节点清单都不许发现，更不许发起任何远端 HTTP 扫描。
+ */
+function scopeAllowsRemoteNodes(scope: TokenScope): boolean {
+  const allowedNodes = scope.allowedNodes ?? (scope.profile === 'restricted' ? ['localhost'] : undefined);
+  if (allowedNodes === undefined) return true;
+  return allowedNodes.some(pattern => !LOCAL_NODE_ALIASES.has(pattern.trim().toLowerCase()));
+}
+
+/** 地址簿节点是否在 Scope 内（本机节点按 localhost 判定，其余按节点别名判定）。 */
+function directoryNodeAllowed(scope: TokenScope, node: DirectoryNode, agentUrl: string): boolean {
+  if (isLocalGatewayUrl(agentUrl, node.agent_url)) return evaluateNodeAccess(scope, 'localhost').allow;
+  return nodeRecordAllowed(scope, node);
+}
+
 /** Shared discovery preserves failed scans even when a search has no matches. */
 async function discoverTargets(agentUrl: string, node: string | undefined, options: McpOptions) {
   let discovery: { status: string; error?: string; exported_at?: string; scope?: string } = { status: 'ok' };
   let targets: { url: string; name: string }[];
+  const scope = scopeOf(options);
+  const localAllowed = !scope || evaluateNodeAccess(scope, 'localhost').allow;
+  const remoteAllowed = !scope || scopeAllowsRemoteNodes(scope);
   if (node === 'all' && options.nodeDirectory) {
     discovery = { status: 'cached', exported_at: options.nodeDirectory.exported_at, scope: 'imported_nodes_only' };
-    targets = options.nodeDirectory.nodes.map(n => ({ url: directoryNodeUrl(n), name: n.name }));
+    targets = options.nodeDirectory.nodes
+      .filter(n => !scope || directoryNodeAllowed(scope, n, agentUrl))
+      .map(n => ({ url: directoryNodeUrl(n), name: n.name }));
+    if (scope && localAllowed && !targets.some(t => isLocalGatewayUrl(agentUrl, t.url))) {
+      targets.unshift({ url: agentUrl, name: 'local' });
+    }
+  } else if (node === 'all' && scope && !remoteAllowed) {
+    // M6：仅本机可达的 Scope —— 不发现远端节点，只扫本机网关。
+    discovery = { status: 'ok', scope: 'localhost_only' };
+    targets = localAllowed ? [{ url: agentUrl, name: 'local' }] : [];
   } else if (node === 'all') {
     try {
       const response = await fetch(`${agentUrl}/nodes`, {
@@ -275,12 +362,21 @@ async function discoverTargets(agentUrl: string, node: string | undefined, optio
       if (self && self.network_online !== undefined && self.network_online !== true) {
         discovery = { status: 'partial', error: 'Tailnet 状态不可用，节点清单可能仅包含本机' };
       }
-      targets = data.nodes.filter(n => n.online || n.is_self).map(n => ({ url: nodeBaseUrl(agentUrl, n), name: n.name }));
+      // M6：候选远端节点先过 evaluateNodeAccess，再决定要不要发起 HTTP 扫描。
+      targets = data.nodes.filter(n => n.online || n.is_self)
+        .filter(n => !scope || nodeRecordAllowed(scope, n))
+        .map(n => ({ url: nodeBaseUrl(agentUrl, n), name: n.name }));
     } catch (error) {
       discovery = { status: 'failed', error: `节点发现失败，仅扫描本机: ${error instanceof Error ? error.message : String(error)}` };
-      targets = [{ url: agentUrl, name: 'local' }];
+      targets = localAllowed ? [{ url: agentUrl, name: 'local' }] : [];
     }
-  } else targets = [{ url: await resolveNodeBaseUrl(agentUrl, node, options.nodeDirectory, options), name: node || 'local' }];
+  } else if (node === undefined) {
+    // 省略 node：只查本机网关（Scope 不允许本机时一个目标都不扫）。
+    targets = localAllowed ? [{ url: agentUrl, name: 'local' }] : [];
+  } else {
+    // 点名访问：节点身份要向目标网关查清才知道，交给结果侧的 Scope 判定（不在这里臆断）。
+    targets = [{ url: await resolveNodeBaseUrl(agentUrl, node, options.nodeDirectory, options), name: node || 'local' }];
+  }
   return { targets, discovery };
 }
 
@@ -783,8 +879,19 @@ function pruneServiceForScope<T extends ScopeService>(service: T, scope: TokenSc
     pruned = { ...pruned, skills: filterServiceSkillEntriesForScope(service.skills, scope) as T['skills'] };
   }
   const metadata = service.metadata as Record<string, unknown> | undefined;
-  if (metadata && typeof metadata === 'object' && metadata.skills !== undefined) {
-    pruned = { ...pruned, metadata: { ...metadata, skills: filterServiceSkillEntriesForScope(metadata.skills, scope) } as T['metadata'] };
+  if (metadata && typeof metadata === 'object') {
+    const nextMetadata: Record<string, unknown> = { ...metadata };
+    if (metadata.skills !== undefined) {
+      nextMetadata.skills = filterServiceSkillEntriesForScope(metadata.skills, scope);
+    }
+    // M8：metadata.remote_skill 与 service.skills / metadata.skills 同权判定，
+    // 受限 Token 不允许时直接删除，绝不泄露远端技能正文。
+    if (metadata.remote_skill !== undefined && metadata.remote_skill !== null) {
+      const remote = metadata.remote_skill as Record<string, unknown>;
+      const name = typeof remote.name === 'string' && remote.name ? remote.name : 'default';
+      if (!evaluateServiceSkillAccess(scope, name, remote, 'search').allow) delete nextMetadata.remote_skill;
+    }
+    pruned = { ...pruned, metadata: nextMetadata as T['metadata'] };
   }
   return pruned;
 }
@@ -830,7 +937,12 @@ function structurallyVisibleMcpTools(options: McpOptions = {}): typeof MCP_TOOLS
 }
 
 export function visibleMcpTools(options: McpOptions = {}): typeof MCP_TOOLS {
-  const resolved = resolveStdioAuthContext(options);
+  const resolved = resolveRuntimeAuth(options);
+  return visibleToolsFor(resolved);
+}
+
+/** 已完成鉴权解析的可见工具清单（避免同一请求里重复校验 Token）。 */
+function visibleToolsFor(resolved: McpOptions): typeof MCP_TOOLS {
   // authToken 存在但本地验不出来：fail-closed，不暴露任何工具。
   if (resolved.authTokenError) return [];
   const base = structurallyVisibleMcpTools(resolved);
@@ -841,7 +953,6 @@ export function visibleMcpTools(options: McpOptions = {}): typeof MCP_TOOLS {
 }
 
 export function createMcpServer(options: McpOptions = {}): Server {
-  const resolvedOptions = resolveStdioAuthContext(options);
   const server = new Server(
     {
       name: 'dreammate-mcp',
@@ -855,11 +966,15 @@ export function createMcpServer(options: McpOptions = {}): Server {
   );
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
-    return { tools: visibleMcpTools(resolvedOptions) };
+    // M5：每次 tools/list 都实时重验 authToken（吊销 / 过期立即清空工具列表）。
+    const runtime = resolveRuntimeAuth(options);
+    if (runtime.authTokenError) return { tools: [] };
+    return { tools: visibleToolsFor(runtime) };
   });
 
   server.setRequestHandler(CallToolRequestSchema, async (request) =>
-    callDreammateTool(request.params.name, request.params.arguments ?? {}, resolvedOptions),
+    // M5：每次 tools/call 都实时重验 authToken（吊销 / 过期 / 非法一律 fail-closed）。
+    callDreammateTool(request.params.name, request.params.arguments ?? {}, options),
   );
 
   return server;
@@ -984,7 +1099,7 @@ export async function callDreammateTool(
   args: Record<string, unknown> = {},
   options: McpOptions = {},
 ): Promise<CallToolResult> {
-  options = resolveStdioAuthContext(options);
+  options = resolveRuntimeAuth(options);
   if (options.authTokenError) {
     return jsonResult({
       error_code: options.authTokenError.errorCode,

@@ -306,3 +306,41 @@ test('M7: a project source whose skill directory escapes realpath(project_root) 
     'project_root 之外的 Skill 目录不得以原项目归属发布');
   assert.ok(catalog.diagnostics.some(item => /leaves its project root/.test(item.error)));
 });
+
+test('M7: a project source without project_root is refused entirely (fail-closed, no skills published)', async t => {
+  const dir = fixture(t);
+  const skills = path.join(dir, 'skills');
+  skill(path.join(skills, 'alpha'), 'alpha');
+  skill(path.join(skills, 'beta'), 'beta');
+  const storagePath = path.join(dir, 'skill-sources.json');
+  fs.writeFileSync(storagePath, JSON.stringify({
+    version: 1,
+    sources: [{
+      id: 'skills-rootless', name: 'rootless', dir: skills, origin: 'session-reader', scope: 'project',
+    }],
+  }));
+  const manager = new SkillSourceManager({ storagePath });
+  const catalog = await manager.catalog();
+  assert.deepEqual(catalog.skills, [], '缺 project_root 的 project 源必须整源 fail-closed（0 个 Skill）');
+  assert.ok(catalog.diagnostics.some(item => /project root/i.test(item.error)), '必须给出清晰的诊断信息');
+  assert.ok(!JSON.stringify(catalog).includes(dir), '诊断信息不得泄露本机路径');
+});
+
+test('M7: a project source whose project_root cannot be resolved is refused entirely (never falls back to a lexical path)', async t => {
+  const dir = fixture(t);
+  const skills = path.join(dir, 'skills');
+  skill(path.join(skills, 'alpha'), 'alpha');
+  const storagePath = path.join(dir, 'skill-sources.json');
+  fs.writeFileSync(storagePath, JSON.stringify({
+    version: 1,
+    sources: [{
+      id: 'skills-unresolved', name: 'unresolved', dir: skills, origin: 'session-reader', scope: 'project',
+      project_root: path.join(dir, 'missing-project-root'),
+    }],
+  }));
+  const manager = new SkillSourceManager({ storagePath });
+  const catalog = await manager.catalog();
+  assert.deepEqual(catalog.skills, [], 'project_root 解析失败必须整源 fail-closed（0 个 Skill）');
+  assert.ok(catalog.diagnostics.some(item => /project root/i.test(item.error)), '必须给出清晰的诊断信息');
+  assert.ok(!JSON.stringify(catalog).includes(dir), '诊断信息不得泄露本机路径');
+});

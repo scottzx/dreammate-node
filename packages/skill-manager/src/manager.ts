@@ -151,8 +151,11 @@ function configOf(input: unknown, stored = false): SourceConfig {
   if (input.project_root !== undefined && input.scope !== 'project' && !hasProject) failure('Only project skill sources can carry a project root');
   if (origin !== 'manual' && (input.scope === undefined || !hasDir)) failure('Automatic skill sources require a directory and scope');
   // Manual `project` sources are project-scoped even though the manual API cannot set `scope` (see visibilityScopeOf).
-  const projectRoot = typeof input.project_root === 'string' ? realDirectory(input.project_root)
-    : hasProject ? realDirectory(expandedDirectory(value)) : undefined;
+  // M7：project 归属绝不回退 lexical path —— realpath 解析失败时保留原值，
+  // 由扫描阶段 fail-closed（跳过该源全部 Skill），绝不拿 lexical path 充数。
+  const projectRoot = typeof input.project_root === 'string'
+    ? (realPathOrUndefined(input.project_root) ?? input.project_root)
+    : hasProject ? (realPathOrUndefined(expandedDirectory(value)) ?? expandedDirectory(value)) : undefined;
   return { id, name: input.name, ...(hasDir ? { dir: expandedDirectory(value) } : { project: expandedDirectory(value) }),
     origin: origin as SkillSourceOrigin, ...(input.scope ? { scope: input.scope as SkillSourceScope } : {}),
     ...(projectRoot ? { project_root: projectRoot } : {}) };
@@ -175,6 +178,11 @@ function comparePaths(left: string, right: string): number {
 
 function realDirectory(directory: string): string {
   try { return fs.realpathSync(directory); } catch { return path.resolve(directory); }
+}
+
+/** realpath 解析；失败返回 undefined（绝不回退 lexical path）。 */
+function realPathOrUndefined(directory: string): string | undefined {
+  try { return fs.realpathSync(directory); } catch { return undefined; }
 }
 
 /**
@@ -435,10 +443,20 @@ function scanSource(source: SourceConfig): ScanResult {
     const anchor = fs.realpathSync(configured);
     if (!fs.statSync(anchor).isDirectory()) failure('Skill source is not a directory');
     // M7：project 级 source 扫描每个 Skill 目录（及入口文件）时，realpath 必须严格位于 realpath(project_root) 之内。
-    const projectRoot = visibilityScopeOf(source) === 'project' ? projectRootOf(source) : undefined;
+    // 缺 project_root 或 realpath 失败一律 fail-closed：跳过该源全部 Skill（0 个）并留下清晰诊断，
+    // 绝不跳过边界检查，也绝不回退 lexical path。
     let realProjectRoot: string | undefined;
-    if (projectRoot !== undefined) {
-      try { realProjectRoot = fs.realpathSync(projectRoot); } catch { realProjectRoot = path.resolve(projectRoot); }
+    if (visibilityScopeOf(source) === 'project') {
+      const declaredRoot = source.project_root ?? source.project;
+      if (!declaredRoot) {
+        errors.add('Project skill source has no project root; refusing to scan');
+        return { skills: [], error: [...errors].join('; ') };
+      }
+      try { realProjectRoot = fs.realpathSync(declaredRoot); }
+      catch {
+        errors.add('Project root could not be resolved; refusing to scan');
+        return { skills: [], error: [...errors].join('; ') };
+      }
     }
     const roots: { root: string; identity: string }[] = [];
     const visited = new Set<string>();
