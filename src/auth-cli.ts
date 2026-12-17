@@ -287,6 +287,317 @@ function tomlString(value: string): string {
   return JSON.stringify(value);
 }
 
+// --- 词法级 TOML 扫描（零外部依赖） ------------------------------------------------
+// 行级正则会被多行字符串里的伪 [section]、行尾注释等边界骗过。这里用最小的词法
+// 扫描器跟踪：多行 basic/literal 字符串（"""...""" / '''...'''）、单行字符串与转义、
+// 行尾注释、括号深度。只有真正的结构行才参与 [section] / key = value 的定位与编辑。
+
+type TomlMultilineDelimiter = '"""' | "'''";
+
+interface TomlAssignmentInfo {
+  lineIndex: number;
+  indent: string;
+  rawKey: string;
+  key: string;
+  equalsIndex: number;
+  valueStart: number;
+  valueEnd: number;
+  commentStart: number;
+}
+
+interface TomlLineRecord {
+  kind: 'blank' | 'comment' | 'section' | 'assignment' | 'other' | 'continuation';
+  path?: string[];
+  assignment?: TomlAssignmentInfo;
+}
+
+interface TomlSection {
+  path: string[];
+  headerIndex: number;
+  end: number;
+}
+
+interface TomlAnalysis {
+  lines: string[];
+  records: TomlLineRecord[];
+  sections: TomlSection[];
+  errors: string[];
+}
+
+function findTomlMultilineClose(line: string, from: number, delimiter: TomlMultilineDelimiter): number {
+  if (delimiter === "'''") {
+    const index = line.indexOf("'''", from);
+    return index < 0 ? -1 : index + 3;
+  }
+  for (let index = from; index < line.length; index += 1) {
+    if (line[index] === '\\') { index += 1; continue; }
+    if (line.startsWith('"""', index)) return index + 3;
+  }
+  return -1;
+}
+
+function skipTomlBasicString(line: string, start: number): number {
+  let index = start + 1;
+  while (index < line.length) {
+    const ch = line[index]!;
+    if (ch === '\\') { index += 2; continue; }
+    if (ch === '"') return index + 1;
+    index += 1;
+  }
+  return line.length;
+}
+
+function skipTomlLiteralString(line: string, start: number): number {
+  const index = line.indexOf("'", start + 1);
+  return index < 0 ? line.length : index + 1;
+}
+
+function parseTomlKeyPath(raw: string): string[] | undefined {
+  const parts: string[] = [];
+  let index = 0;
+  while (index < raw.length) {
+    while (index < raw.length && (raw[index] === ' ' || raw[index] === '\t')) index += 1;
+    if (index >= raw.length) return undefined;
+    const ch = raw[index]!;
+    if (ch === '"' || ch === "'") {
+      if (ch === '"') {
+        const end = skipTomlBasicString(raw, index);
+        if (end > raw.length || end === index + 1 || raw[end - 1] !== '"') return undefined;
+        try { parts.push(JSON.parse(raw.slice(index, end)) as string); }
+        catch { parts.push(raw.slice(index + 1, end - 1)); }
+        index = end;
+      } else {
+        const end = skipTomlLiteralString(raw, index);
+        if (end === index + 1 || raw[end - 1] !== "'") return undefined;
+        parts.push(raw.slice(index + 1, end - 1));
+        index = end;
+      }
+    } else {
+      let end = index;
+      while (end < raw.length && raw[end] !== '.' && raw[end] !== ' ' && raw[end] !== '\t') end += 1;
+      if (end === index) return undefined;
+      parts.push(raw.slice(index, end));
+      index = end;
+    }
+    while (index < raw.length && (raw[index] === ' ' || raw[index] === '\t')) index += 1;
+    if (index < raw.length) {
+      if (raw[index] !== '.') return undefined;
+      index += 1;
+    }
+  }
+  return parts.length > 0 ? parts : undefined;
+}
+
+function parseTomlSectionHeaderAt(line: string, at: number): { path: string[]; arrayTable: boolean } | undefined {
+  if (line[at] !== '[') return undefined;
+  const arrayTable = line[at + 1] === '[';
+  const closing = arrayTable ? ']]' : ']';
+  let quote: string | undefined;
+  let end = -1;
+  for (let index = at + (arrayTable ? 2 : 1); index < line.length; index += 1) {
+    const ch = line[index]!;
+    if (quote) {
+      if (quote === '"' && ch === '\\') { index += 1; continue; }
+      if (ch === quote) quote = undefined;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (line.startsWith(closing, index)) { end = index; break; }
+  }
+  if (end < 0) return undefined;
+  const inner = line.slice(at + (arrayTable ? 2 : 1), end).trim();
+  const tail = line.slice(end + closing.length).trim();
+  if (tail !== '' && !tail.startsWith('#')) return undefined;
+  if (!inner) return undefined;
+  const path = parseTomlKeyPath(inner);
+  if (!path) return undefined;
+  return { path, arrayTable };
+}
+
+function findTomlAssignmentEquals(line: string, start: number): number {
+  let index = start;
+  let nested = 0;
+  while (index < line.length) {
+    const ch = line[index]!;
+    if (ch === '#') return -1;
+    if (ch === '"') {
+      if (line.startsWith('"""', index)) return -1;
+      index = skipTomlBasicString(line, index);
+      continue;
+    }
+    if (ch === "'") {
+      if (line.startsWith("'''", index)) return -1;
+      index = skipTomlLiteralString(line, index);
+      continue;
+    }
+    if (ch === '{' || ch === '[') nested += 1;
+    else if (ch === '}' || ch === ']') nested -= 1;
+    else if (ch === '=' && nested === 0) return index;
+    index += 1;
+  }
+  return -1;
+}
+
+function findTomlCommentStart(line: string, from: number): number {
+  let index = from;
+  while (index < line.length) {
+    const ch = line[index]!;
+    if (ch === '#') return index;
+    if (ch === '"') {
+      if (line.startsWith('"""', index)) return -1;
+      index = skipTomlBasicString(line, index);
+      continue;
+    }
+    if (ch === "'") {
+      if (line.startsWith("'''", index)) return -1;
+      index = skipTomlLiteralString(line, index);
+      continue;
+    }
+    index += 1;
+  }
+  return -1;
+}
+
+function analyzeToml(text: string): TomlAnalysis {
+  const lines = text.split('\n');
+  const records: TomlLineRecord[] = [];
+  const sectionHeaders: Array<{ path: string[]; headerIndex: number }> = [];
+  const errors: string[] = [];
+  let multi: TomlMultilineDelimiter | undefined;
+  let depth = 0;
+  let currentLine = 0;
+
+  const scanTail = (line: string, start: number): void => {
+    let index = start;
+    while (index < line.length) {
+      const ch = line[index]!;
+      if (ch === '#') return;
+      if (ch === '"') {
+        if (line.startsWith('"""', index)) {
+          const close = findTomlMultilineClose(line, index + 3, '"""');
+          if (close < 0) { multi = '"""'; return; }
+          index = close;
+          continue;
+        }
+        const end = skipTomlBasicString(line, index);
+        if (end === line.length && line[end - 1] !== '"') errors.push(`第 ${currentLine + 1} 行 TOML 字符串未闭合`);
+        index = end;
+        continue;
+      }
+      if (ch === "'") {
+        if (line.startsWith("'''", index)) {
+          const close = findTomlMultilineClose(line, index + 3, "'''");
+          if (close < 0) { multi = "'''"; return; }
+          index = close;
+          continue;
+        }
+        const end = skipTomlLiteralString(line, index);
+        if (end === line.length && line[end - 1] !== "'") errors.push(`第 ${currentLine + 1} 行 TOML 字符串未闭合`);
+        index = end;
+        continue;
+      }
+      if (ch === '{' || ch === '[') depth += 1;
+      else if (ch === '}' || ch === ']') {
+        depth -= 1;
+        if (depth < 0) { errors.push(`第 ${currentLine + 1} 行 TOML 括号不配对`); depth = 0; return; }
+      }
+      index += 1;
+    }
+  };
+
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+    currentLine = lineIndex;
+    const line = lines[lineIndex]!;
+
+    if (multi !== undefined) {
+      const close = findTomlMultilineClose(line, 0, multi);
+      if (close < 0) { records.push({ kind: 'continuation' }); continue; }
+      multi = undefined;
+      records.push({ kind: 'continuation' });
+      scanTail(line, close);
+      continue;
+    }
+
+    if (depth > 0) {
+      records.push({ kind: 'continuation' });
+      scanTail(line, 0);
+      continue;
+    }
+
+    const indent = /^[ \t]*/.exec(line)![0];
+    const start = indent.length;
+    if (line.slice(start).trim() === '') { records.push({ kind: 'blank' }); continue; }
+    if (line[start] === '#') { records.push({ kind: 'comment' }); continue; }
+
+    if (line[start] === '[') {
+      const header = parseTomlSectionHeaderAt(line, start);
+      if (header) {
+        records.push({ kind: 'section', path: header.path });
+        sectionHeaders.push({ path: header.path, headerIndex: lineIndex });
+        continue;
+      }
+      errors.push(`第 ${lineIndex + 1} 行 TOML 表头无法解析`);
+      records.push({ kind: 'other' });
+      continue;
+    }
+
+    const equals = findTomlAssignmentEquals(line, start);
+    if (equals >= 0) {
+      const rawKey = line.slice(start, equals).trim();
+      const keyParts = parseTomlKeyPath(rawKey);
+      if (keyParts) {
+        let valueStart = equals + 1;
+        while (valueStart < line.length && (line[valueStart] === ' ' || line[valueStart] === '\t')) valueStart += 1;
+        const commentStart = findTomlCommentStart(line, valueStart);
+        let valueEnd = commentStart < 0 ? line.length : commentStart;
+        while (valueEnd > valueStart && (line[valueEnd - 1] === ' ' || line[valueEnd - 1] === '\t')) valueEnd -= 1;
+        records.push({
+          kind: 'assignment',
+          assignment: {
+            lineIndex,
+            indent,
+            rawKey,
+            key: keyParts.map(part => part.toLowerCase()).join('.'),
+            equalsIndex: equals,
+            valueStart,
+            valueEnd,
+            commentStart,
+          },
+        });
+        scanTail(line, valueStart);
+        continue;
+      }
+    }
+
+    errors.push(`第 ${lineIndex + 1} 行 TOML 结构无法解析`);
+    records.push({ kind: 'other' });
+    scanTail(line, start);
+  }
+
+  if (multi !== undefined) errors.push('TOML 多行字符串未闭合');
+  if (depth !== 0) errors.push('TOML 括号不配对');
+
+  const sections: TomlSection[] = sectionHeaders.map((header, index) => ({
+    path: header.path,
+    headerIndex: header.headerIndex,
+    end: index + 1 < sectionHeaders.length ? sectionHeaders[index + 1]!.headerIndex : lines.length,
+  }));
+  return { lines, records, sections, errors };
+}
+
+function samePath(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((part, index) => part === right[index]);
+}
+
+function tomlAssignmentsInRange(analysis: TomlAnalysis, from: number, to: number): TomlAssignmentInfo[] {
+  const result: TomlAssignmentInfo[] = [];
+  for (let index = from; index < to; index += 1) {
+    const record = analysis.records[index];
+    if (record?.kind === 'assignment' && record.assignment) result.push(record.assignment);
+  }
+  return result;
+}
+
 function findTopLevelEquals(text: string): number {
   let quote: string | undefined;
   let depth = 0;
@@ -328,71 +639,7 @@ function splitTopLevelCommas(text: string): string[] {
   return parts;
 }
 
-function normalizeTomlAssignmentKey(raw: string): string {
-  return raw.split('.').map(part => part.trim().replace(/^["']|["']$/g, '')).join('.').toLowerCase();
-}
-
-function parseTomlAssignment(line: string): { key: string; indent: string; equals: number } | undefined {
-  const indentMatch = /^\s*/.exec(line);
-  const indent = indentMatch ? indentMatch[0] : '';
-  const body = line.slice(indent.length);
-  if (!body || body.startsWith('#')) return undefined;
-  const equals = findTopLevelEquals(body);
-  if (equals < 0) return undefined;
-  return { key: normalizeTomlAssignmentKey(body.slice(0, equals)), indent, equals };
-}
-
-function parseTomlSectionHeader(line: string): string[] | undefined {
-  const trimmed = line.trim();
-  if (!trimmed.startsWith('[')) return undefined;
-  const match = /^\[\[?\s*(.+?)\s*\]\]?\s*(?:#.*)?$/.exec(trimmed);
-  if (!match) return undefined;
-  const raw = match[1]!;
-  const parts: string[] = [];
-  let buffer = '';
-  let quote: string | undefined;
-  for (let index = 0; index < raw.length; index += 1) {
-    const ch = raw[index]!;
-    if (quote) { if (ch === quote) quote = undefined; else buffer += ch; continue; }
-    if (ch === '"' || ch === "'") { quote = ch; continue; }
-    if (ch === '.') { parts.push(buffer.trim()); buffer = ''; continue; }
-    buffer += ch;
-  }
-  parts.push(buffer.trim());
-  return parts;
-}
-
-interface TomlSection {
-  path: string[];
-  headerIndex: number;
-  end: number;
-}
-
-function tomlSections(lines: string[]): TomlSection[] {
-  const headers: Array<{ path: string[]; index: number }> = [];
-  lines.forEach((line, index) => {
-    const pathParts = parseTomlSectionHeader(line);
-    if (pathParts) headers.push({ path: pathParts, index });
-  });
-  return headers.map((header, index) => ({
-    path: header.path,
-    headerIndex: header.index,
-    end: index + 1 < headers.length ? headers[index + 1]!.index : lines.length,
-  }));
-}
-
-function samePath(left: readonly string[], right: readonly string[]): boolean {
-  return left.length === right.length && left.every((part, index) => part === right[index]);
-}
-
-function findKeyLine(lines: string[], from: number, to: number, key: string): number {
-  for (let index = from; index < to; index += 1) {
-    const parsed = parseTomlAssignment(lines[index]!);
-    if (parsed && parsed.key === key) return index;
-  }
-  return -1;
-}
-
+/** 重写 inline table 花括号内部：只替换 Authorization，其余键与顺序原样保留。返回不含花括号的内容。 */
 function updateInlineHttpHeaders(inner: string, authorization: string): string {
   const entries = splitTopLevelCommas(inner).map(part => part.trim()).filter(Boolean);
   let found = false;
@@ -408,108 +655,284 @@ function updateInlineHttpHeaders(inner: string, authorization: string): string {
     } else next.push(entry);
   }
   if (!found) next.push(`Authorization = ${tomlString(authorization)}`);
-  return `{ ${next.join(', ')} }`;
+  return next.join(', ');
+}
+
+/** 从 `{` 开始找到配平的 `}` 之后的位置（跨行、跳过字符串与注释）。 */
+function findTomlInlineTableEnd(text: string, start: number): number {
+  let depth = 0;
+  let index = start;
+  while (index < text.length) {
+    const ch = text[index]!;
+    if (ch === '#') {
+      const newline = text.indexOf('\n', index);
+      index = newline < 0 ? text.length : newline + 1;
+      continue;
+    }
+    if (ch === '"') {
+      if (text.startsWith('"""', index)) {
+        const close = findTomlMultilineClose(text, index + 3, '"""');
+        if (close < 0) throw new Error('Codex TOML inline table 内字符串未闭合');
+        index = close;
+        continue;
+      }
+      index = skipTomlBasicString(text, index);
+      continue;
+    }
+    if (ch === "'") {
+      if (text.startsWith("'''", index)) {
+        const close = findTomlMultilineClose(text, index + 3, "'''");
+        if (close < 0) throw new Error('Codex TOML inline table 内字符串未闭合');
+        index = close;
+        continue;
+      }
+      index = skipTomlLiteralString(text, index);
+      continue;
+    }
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return index + 1;
+      if (depth < 0) break;
+    }
+    index += 1;
+  }
+  throw new Error('Codex TOML http_headers inline table 花括号不配对');
+}
+
+function replaceAssignmentValue(lines: string[], assignment: TomlAssignmentInfo, newValue: string): void {
+  const line = lines[assignment.lineIndex]!;
+  lines[assignment.lineIndex] = line.slice(0, assignment.valueStart) + newValue + line.slice(assignment.valueEnd);
+}
+
+function replaceInlineHttpHeadersTable(text: string, assignment: TomlAssignmentInfo, authorization: string): string {
+  let offset = 0;
+  for (let lineIndex = 0; lineIndex < assignment.lineIndex; lineIndex += 1) {
+    offset = text.indexOf('\n', offset) + 1;
+  }
+  const start = offset + assignment.valueStart;
+  if (text[start] !== '{') throw new Error('Codex TOML http_headers 不是 inline table，无法安全替换');
+  const end = findTomlInlineTableEnd(text, start);
+  const lineEnd = text.indexOf('\n', end);
+  const tail = text.slice(end, lineEnd < 0 ? text.length : lineEnd).trim();
+  if (tail !== '' && !tail.startsWith('#')) throw new Error('Codex TOML http_headers inline table 之后存在无法安全解析的内容');
+  const inner = text.slice(start + 1, end - 1);
+  return `${text.slice(0, start)}{ ${updateInlineHttpHeaders(inner, authorization)} }${text.slice(end)}`;
+}
+
+/** 写入前自检：确认目标 section 的 http_headers 只有一种合法形态且 Authorization 已就位。 */
+function assertSafeCodexConfig(nextText: string, authorization: string): void {
+  const analysis = analyzeToml(nextText);
+  if (analysis.errors.length > 0) throw new Error(`Codex TOML 写入自检失败: ${analysis.errors.join('; ')}`);
+  const mains = analysis.sections.filter(section => samePath(section.path, ['mcp_servers', 'dreammate-node']));
+  if (mains.length !== 1) throw new Error('Codex TOML 写入自检失败: 目标 section 数量异常');
+  const main = mains[0]!;
+  const assignments = tomlAssignmentsInRange(analysis, main.headerIndex + 1, main.end);
+  const plain = assignments.filter(item => item.key === 'http_headers');
+  const dotted = assignments.filter(item => item.key.startsWith('http_headers.'));
+  const subs = analysis.sections.filter(section => samePath(section.path, ['mcp_servers', 'dreammate-node', 'http_headers']));
+  if (plain.length + subs.length + (dotted.length > 0 ? 1 : 0) !== 1) {
+    throw new Error('Codex TOML 写入自检失败: http_headers 定义缺失或重复');
+  }
+  const blockLines = [...analysis.lines.slice(main.headerIndex, main.end)];
+  for (const sub of subs) blockLines.push(...analysis.lines.slice(sub.headerIndex, sub.end));
+  const block = blockLines.join('\n');
+  if (!block.includes(tomlString(authorization))) {
+    throw new Error('Codex TOML 写入自检失败: Authorization 未写入');
+  }
 }
 
 /**
  * 把 `[mcp_servers.dreammate-node]` 的 `http_headers.Authorization` 写成给定 Bearer 值。
- * 支持 inline table / 子表 / 点号键三种常见 TOML 结构，并尽量保留原文件其他内容与注释。
+ * 支持 inline table / 子表 / 点号键三种常见 TOML 结构；词法级扫描避免误改多行字符串里的
+ * 伪 section；保留行尾注释与同行其他 header；无法安全解析时 fail-closed 抛错。
  */
 export function upsertCodexDreammateConfig(text: string, url: string, token: string): string {
   const normalized = text.replace(/\r\n/g, '\n');
-  const lines = normalized.length === 0 ? [] : normalized.split('\n');
-  if (lines.length && lines[lines.length - 1] === '') lines.pop();
   const authorization = `Bearer ${token}`;
+  const initial = analyzeToml(normalized);
+  if (initial.errors.length > 0) throw new Error(`Codex TOML 解析失败: ${initial.errors.join('; ')}`);
 
-  const locateMain = (): TomlSection | undefined =>
-    tomlSections(lines).find(section => samePath(section.path, ['mcp_servers', 'dreammate-node']));
-
-  let main = locateMain();
-  if (!main) {
-    if (lines.length && lines[lines.length - 1]!.trim() !== '') lines.push('');
-    lines.push('[mcp_servers.dreammate-node]', `url = ${tomlString(url)}`, `http_headers = { Authorization = ${tomlString(authorization)} }`);
-    return `${lines.join('\n')}\n`;
+  const mainSections = initial.sections.filter(section => samePath(section.path, ['mcp_servers', 'dreammate-node']));
+  if (mainSections.length > 1) throw new Error('Codex TOML 存在多个 [mcp_servers.dreammate-node] 节，无法安全定位');
+  if (mainSections.length === 0) {
+    let prefix = normalized;
+    if (prefix.length > 0 && !prefix.endsWith('\n')) prefix += '\n';
+    if (prefix.length > 0 && !prefix.endsWith('\n\n')) prefix += '\n';
+    const nextText = `${prefix}[mcp_servers.dreammate-node]\nurl = ${tomlString(url)}\nhttp_headers = { Authorization = ${tomlString(authorization)} }\n`;
+    assertSafeCodexConfig(nextText, authorization);
+    return nextText;
   }
+
+  const lines = initial.lines;
 
   // 1) url：保留原行重写值；没有就插在节标题后。
-  const urlLine = findKeyLine(lines, main.headerIndex + 1, main.end, 'url');
-  if (urlLine === -1) lines.splice(main.headerIndex + 1, 0, `url = ${tomlString(url)}`);
-  else lines[urlLine] = `${parseTomlAssignment(lines[urlLine]!)!.indent}url = ${tomlString(url)}`;
+  let analysis = analyzeToml(lines.join('\n'));
+  let main = analysis.sections.filter(section => samePath(section.path, ['mcp_servers', 'dreammate-node']))[0]!;
+  let assignments = tomlAssignmentsInRange(analysis, main.headerIndex + 1, main.end);
+  const urlAssignment = assignments.find(item => item.key === 'url');
+  if (urlAssignment) replaceAssignmentValue(lines, urlAssignment, tomlString(url));
+  else lines.splice(main.headerIndex + 1, 0, `url = ${tomlString(url)}`);
 
-  main = locateMain()!;
-  const sections = tomlSections(lines);
-  const sub = sections.find(section => samePath(section.path, ['mcp_servers', 'dreammate-node', 'http_headers']));
+  analysis = analyzeToml(lines.join('\n'));
+  main = analysis.sections.filter(section => samePath(section.path, ['mcp_servers', 'dreammate-node']))[0]!;
+  assignments = tomlAssignmentsInRange(analysis, main.headerIndex + 1, main.end);
+  const subs = analysis.sections.filter(section => samePath(section.path, ['mcp_servers', 'dreammate-node', 'http_headers']));
+  const inlineAssignments = assignments.filter(item => item.key === 'http_headers');
+  const dottedAssignments = assignments.filter(item => item.key.startsWith('http_headers.'));
 
-  if (sub) {
-    const authorizationLine = findKeyLine(lines, sub.headerIndex + 1, sub.end, 'authorization');
-    if (authorizationLine === -1) lines.splice(sub.headerIndex + 1, 0, `Authorization = ${tomlString(authorization)}`);
-    else lines[authorizationLine] = `${parseTomlAssignment(lines[authorizationLine]!)!.indent}Authorization = ${tomlString(authorization)}`;
-    return `${lines.join('\n')}\n`;
-  }
+  if (inlineAssignments.length > 1) throw new Error('Codex TOML 存在重复的 http_headers 键，拒绝写入');
+  if (subs.length > 1) throw new Error('Codex TOML 存在多个 [mcp_servers.dreammate-node.http_headers] 子表，拒绝写入');
+  const forms = (inlineAssignments.length > 0 ? 1 : 0) + (subs.length > 0 ? 1 : 0) + (dottedAssignments.length > 0 ? 1 : 0);
+  if (forms > 1) throw new Error('Codex TOML 的 http_headers 存在冲突定义（inline/子表/点号键并存），拒绝写入');
 
-  const inlineLine = findKeyLine(lines, main.headerIndex + 1, main.end, 'http_headers');
-  if (inlineLine !== -1) {
-    const assignment = parseTomlAssignment(lines[inlineLine]!)!;
-    const firstLineBody = lines[inlineLine]!.slice(assignment.indent.length);
-    const remainder = firstLineBody.slice(assignment.equals + 1).trim();
-    if (remainder.startsWith('{')) {
-      // 可能是单行或多行 inline table：收集到花括号配平为止。
-      let depth = 0;
-      let lastLine = inlineLine;
-      let collected = '';
-      for (let index = inlineLine; index < main.end; index += 1) {
-        const chunk = index === inlineLine ? lines[index]!.slice(assignment.indent.length + assignment.equals + 1) : lines[index]!;
-        collected += collected ? `\n${chunk}` : chunk;
-        for (const ch of chunk) {
-          if (ch === '{') depth += 1;
-          else if (ch === '}') depth -= 1;
-        }
-        lastLine = index;
-        if (depth === 0) break;
-      }
-      const trimmed = collected.trim();
-      if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
-        const next = `${assignment.indent}http_headers = ${updateInlineHttpHeaders(trimmed.slice(1, -1), authorization)}`;
-        lines.splice(inlineLine, lastLine - inlineLine + 1, next);
-        return `${lines.join('\n')}\n`;
-      }
+  let nextText: string;
+  if (subs.length === 1) {
+    const sub = subs[0]!;
+    const subAssignments = tomlAssignmentsInRange(analysis, sub.headerIndex + 1, sub.end);
+    const authAssignments = subAssignments.filter(item => item.key === 'authorization');
+    if (authAssignments.length > 1) throw new Error('Codex TOML 子表存在重复的 Authorization 键，拒绝写入');
+    if (authAssignments.length === 1) replaceAssignmentValue(lines, authAssignments[0]!, tomlString(authorization));
+    else lines.splice(sub.headerIndex + 1, 0, `Authorization = ${tomlString(authorization)}`);
+    nextText = lines.join('\n');
+  } else if (inlineAssignments.length === 1) {
+    nextText = replaceInlineHttpHeadersTable(lines.join('\n'), inlineAssignments[0]!, authorization);
+  } else if (dottedAssignments.length > 0) {
+    const authAssignment = dottedAssignments.find(item => item.key === 'http_headers.authorization');
+    if (authAssignment) {
+      replaceAssignmentValue(lines, authAssignment, tomlString(authorization));
+      nextText = lines.join('\n');
+    } else {
+      const last = dottedAssignments.reduce((left, right) => right.lineIndex > left.lineIndex ? right : left);
+      lines.splice(last.lineIndex + 1, 0, `${last.indent}http_headers.Authorization = ${tomlString(authorization)}`);
+      nextText = lines.join('\n');
     }
+  } else {
+    // 没有 http_headers：插入到本节最后一行有效内容之后。
+    let insertAt = main.end;
+    while (insertAt - 1 > main.headerIndex && lines[insertAt - 1]!.trim() === '') insertAt -= 1;
+    lines.splice(insertAt, 0, `http_headers = { Authorization = ${tomlString(authorization)} }`);
+    nextText = lines.join('\n');
   }
 
-  // 点号键：http_headers.Authorization = "..."
-  const dottedAuthorization = findKeyLine(lines, main.headerIndex + 1, main.end, 'http_headers.authorization');
-  if (dottedAuthorization !== -1) {
-    lines[dottedAuthorization] = `${parseTomlAssignment(lines[dottedAuthorization]!)!.indent}http_headers.Authorization = ${tomlString(authorization)}`;
-    return `${lines.join('\n')}\n`;
-  }
-  for (let index = main.headerIndex + 1; index < main.end; index += 1) {
-    const parsed = parseTomlAssignment(lines[index]!);
-    if (parsed && parsed.key.startsWith('http_headers.')) {
-      lines.splice(index + 1, 0, `${parsed.indent}http_headers.Authorization = ${tomlString(authorization)}`);
-      return `${lines.join('\n')}\n`;
-    }
-  }
-
-  // 没有 http_headers：插入到本节最后一行有效内容之后。
-  let insertAt = main.end;
-  while (insertAt - 1 > main.headerIndex && lines[insertAt - 1]!.trim() === '') insertAt -= 1;
-  lines.splice(insertAt, 0, `http_headers = { Authorization = ${tomlString(authorization)} }`);
-  return `${lines.join('\n')}\n`;
+  assertSafeCodexConfig(nextText, authorization);
+  return nextText;
 }
 
-/** 更新 JSON 客户端配置的 mcpServers["dreammate-node"]（保留其他条目与其他字段）。 */
+// --- S4：JSON 配置精准文本范围写回（保留无关字段与大整数字面量） ---------------------
+
+function skipJsonWhitespace(text: string, index: number): number {
+  let cursor = index;
+  while (cursor < text.length && (text[cursor] === ' ' || text[cursor] === '\t' || text[cursor] === '\n' || text[cursor] === '\r')) cursor += 1;
+  return cursor;
+}
+
+/** text[index] 是 `"`，返回闭合引号之后的位置。 */
+function skipJsonString(text: string, index: number): number {
+  let cursor = index + 1;
+  while (cursor < text.length) {
+    const ch = text[cursor]!;
+    if (ch === '\\') { cursor += 2; continue; }
+    if (ch === '"') return cursor + 1;
+    cursor += 1;
+  }
+  throw new Error('JSON 字符串未闭合');
+}
+
+interface JsonMemberSpan {
+  key: string;
+  keyStart: number;
+  valueStart: number;
+  valueEnd: number;
+}
+
+interface JsonObjectScan {
+  members: JsonMemberSpan[];
+  closeIndex: number;
+}
+
+/** 扫描一个 JSON object（text[openIndex] === '{'），返回顶层成员与闭合 `}` 的下标。 */
+function scanJsonObject(text: string, openIndex: number): JsonObjectScan {
+  if (text[openIndex] !== '{') throw new Error('JSON object 起点不是 {');
+  const members: JsonMemberSpan[] = [];
+  let index = openIndex + 1;
+  while (true) {
+    index = skipJsonWhitespace(text, index);
+    if (text[index] === '}') return { members, closeIndex: index };
+    if (text[index] !== '"') throw new Error('JSON object 属性名必须是字符串');
+    const keyStart = index;
+    const keyEnd = skipJsonString(text, index);
+    let key: string;
+    try { key = JSON.parse(text.slice(keyStart, keyEnd)) as string; } catch { throw new Error('JSON object 属性名无法解析'); }
+    index = skipJsonWhitespace(text, keyEnd);
+    if (text[index] !== ':') throw new Error('JSON object 属性名后缺少冒号');
+    index = skipJsonWhitespace(text, index + 1);
+    const valueStart = index;
+    index = skipJsonValue(text, index);
+    members.push({ key, keyStart, valueStart, valueEnd: index });
+    index = skipJsonWhitespace(text, index);
+    if (text[index] === ',') { index += 1; continue; }
+    if (text[index] === '}') return { members, closeIndex: index };
+    throw new Error('JSON object 成员分隔符异常');
+  }
+}
+
+function skipJsonValue(text: string, index: number): number {
+  const ch = text[index];
+  if (ch === '"') return skipJsonString(text, index);
+  if (ch === '{') return scanJsonObject(text, index).closeIndex + 1;
+  if (ch === '[') {
+    let cursor = index + 1;
+    while (true) {
+      cursor = skipJsonWhitespace(text, cursor);
+      if (text[cursor] === ']') return cursor + 1;
+      cursor = skipJsonValue(text, cursor);
+      cursor = skipJsonWhitespace(text, cursor);
+      if (text[cursor] === ',') { cursor += 1; continue; }
+      if (text[cursor] === ']') return cursor + 1;
+      throw new Error('JSON array 分隔符异常');
+    }
+  }
+  let cursor = index;
+  while (cursor < text.length && ![' ', '\t', '\n', '\r', ',', '}', ']'].includes(text[cursor]!)) cursor += 1;
+  if (cursor === index) throw new Error('JSON 值缺失');
+  return cursor;
+}
+
+function findJsonMember(scan: JsonObjectScan, key: string): JsonMemberSpan | undefined {
+  const hits = scan.members.filter(member => member.key === key);
+  if (hits.length > 1) throw new Error(`JSON 存在重复键 ${key}，无法安全定位`);
+  return hits[0];
+}
+
+/** 在 object 闭合 `}` 前插入一个成员（保持原文本其余字节不变）。 */
+function insertJsonMember(text: string, openIndex: number, closeIndex: number, key: string, valueText: string): string {
+  const beforeClose = text.slice(openIndex + 1, closeIndex);
+  if (beforeClose.trim() === '') {
+    return `${text.slice(0, openIndex + 1)}\n  ${JSON.stringify(key)}: ${valueText}\n${text.slice(closeIndex)}`;
+  }
+  let insertAt = closeIndex;
+  while (insertAt > openIndex + 1 && /\s/.test(text[insertAt - 1]!)) insertAt -= 1;
+  return `${text.slice(0, insertAt)},\n  ${JSON.stringify(key)}: ${valueText}${text.slice(insertAt)}`;
+}
+
+/** 更新 JSON 客户端配置的 mcpServers["dreammate-node"]（保留其他条目与无关字段的原始字节）。 */
 export function upsertJsonDreammateNode(
   originalText: string | undefined,
   options: { url: string; token: string; type?: string },
 ): string {
+  const base = originalText ?? '';
   let root: Record<string, unknown> = {};
-  if (originalText !== undefined && originalText.trim()) {
+  if (base.trim()) {
     let parsed: unknown;
-    try { parsed = JSON.parse(originalText); } catch { throw new Error('客户端配置不是有效 JSON'); }
+    try { parsed = JSON.parse(base); } catch { throw new Error('客户端配置不是有效 JSON'); }
     if (!isRecord(parsed)) throw new Error('客户端配置根必须是 JSON 对象');
-    root = parsed;
+    root = parsed as Record<string, unknown>;
   }
-  const servers = isRecord(root.mcpServers) ? { ...root.mcpServers } : {};
+
+  const serversValue = root.mcpServers;
+  if (serversValue !== undefined && !isRecord(serversValue)) throw new Error('mcpServers 必须是 JSON 对象');
+  const servers = isRecord(serversValue) ? serversValue : {};
   const previous = isRecord(servers['dreammate-node']) ? servers['dreammate-node'] as Record<string, unknown> : {};
   const entry: Record<string, unknown> = { ...previous };
   if (options.type !== undefined) entry.type = options.type;
@@ -517,9 +940,43 @@ export function upsertJsonDreammateNode(
   const headers = isRecord(entry.headers) ? { ...entry.headers } : {};
   headers.Authorization = `Bearer ${options.token}`;
   entry.headers = headers;
-  servers['dreammate-node'] = entry;
-  root.mcpServers = servers;
-  return `${JSON.stringify(root, null, 2)}\n`;
+
+  if (!base.trim()) {
+    return `${JSON.stringify({ mcpServers: { 'dreammate-node': entry } }, null, 2)}\n`;
+  }
+
+  const rootStart = skipJsonWhitespace(base, 0);
+  if (base[rootStart] !== '{') throw new Error('客户端配置根必须是 JSON 对象');
+  const rootScan = scanJsonObject(base, rootStart);
+  const entryJson = JSON.stringify(entry);
+
+  let nextText: string;
+  const serversMember = findJsonMember(rootScan, 'mcpServers');
+  if (!serversMember) {
+    const serversText = JSON.stringify({ 'dreammate-node': entry });
+    nextText = insertJsonMember(base, rootStart, rootScan.closeIndex, 'mcpServers', serversText);
+  } else {
+    if (base[serversMember.valueStart] !== '{') throw new Error('mcpServers 必须是 JSON 对象');
+    const serversScan = scanJsonObject(base, serversMember.valueStart);
+    const entryMember = findJsonMember(serversScan, 'dreammate-node');
+    if (!entryMember) {
+      nextText = insertJsonMember(base, serversMember.valueStart, serversScan.closeIndex, 'dreammate-node', entryJson);
+    } else {
+      nextText = `${base.slice(0, entryMember.valueStart)}${entryJson}${base.slice(entryMember.valueEnd)}`;
+    }
+  }
+
+  // 写入前二次验真：必须仍是合法 JSON，且目标条目为预期值。
+  let reparsed: unknown;
+  try { reparsed = JSON.parse(nextText); } catch { throw new Error('JSON 写回自检失败: 结果不是合法 JSON'); }
+  if (!isRecord(reparsed) || !isRecord(reparsed.mcpServers) || !isRecord(reparsed.mcpServers['dreammate-node'])) {
+    throw new Error('JSON 写回自检失败: mcpServers["dreammate-node"] 缺失');
+  }
+  const check = reparsed.mcpServers['dreammate-node'] as Record<string, unknown>;
+  if (check.url !== options.url || !isRecord(check.headers) || check.headers.Authorization !== `Bearer ${options.token}`) {
+    throw new Error('JSON 写回自检失败: dreammate-node 条目内容不符');
+  }
+  return nextText;
 }
 
 export interface SyncClientOutcome {
@@ -546,9 +1003,13 @@ export interface SyncClientsResult {
   clients: SyncClientOutcome[];
 }
 
+function localClientTokenPath(authDir: string, clientId: string): string {
+  return path.join(authDir, 'clients', `${clientId}.token`);
+}
+
 function readLocalClientToken(authDir: string, clientId: string): string | undefined {
   try {
-    const value = fs.readFileSync(path.join(authDir, 'clients', `${clientId}.token`), 'utf8').trim();
+    const value = fs.readFileSync(localClientTokenPath(authDir, clientId), 'utf8').trim();
     return value || undefined;
   } catch { return undefined; }
 }
@@ -573,15 +1034,128 @@ function writeConfigWithBackup(configPath: string, content: string): { backupPat
   return backupCreated ? { backupPath } : {};
 }
 
+interface SyncClientTarget {
+  spec: SyncClientSpec;
+  configPath: string;
+  detected: boolean;
+}
+
+interface SyncClientPreflight extends SyncClientTarget {
+  original?: string;
+}
+
+const SYNC_PREFLIGHT_TOKEN = 'dmc_preflight_placeholder_0000000000000000000000';
+
+function buildClientConfigText(spec: SyncClientSpec, original: string | undefined, mcpUrl: string, token: string): string {
+  return spec.json
+    ? upsertJsonDreammateNode(original, { url: mcpUrl, token, ...(spec.forceHttpType ? { type: 'http' } : {}) })
+    : upsertCodexDreammateConfig(original ?? '', mcpUrl, token);
+}
+
+/** 预检可写性：已存在文件本身可写，且最近的已存在父目录可写（原子写要在这里建临时文件）。 */
+function ensureSyncTargetWritable(configPath: string): void {
+  if (fs.existsSync(configPath)) {
+    fs.accessSync(configPath, fs.constants.R_OK | fs.constants.W_OK);
+  }
+  let directory = path.dirname(configPath);
+  while (!fs.existsSync(directory)) {
+    const parent = path.dirname(directory);
+    if (parent === directory) break;
+    directory = parent;
+  }
+  fs.accessSync(directory, fs.constants.W_OK);
+}
+
+/**
+ * 阶段 1 预检：只读配置文件 + 纯函数试改写（占位 token），不写任何文件、不调用 :36910。
+ * 任一目标失败都必须在签发/轮换任何 Token 之前中止。
+ */
+function preflightSyncTarget(target: SyncClientTarget, mcpUrl: string): SyncClientPreflight {
+  const original = target.detected ? fs.readFileSync(target.configPath, 'utf8') : undefined;
+  // 语法合法 + 可安全定位更新点：占位 token 走一遍同一纯函数（抛错即预检失败）。
+  buildClientConfigText(target.spec, original, mcpUrl, SYNC_PREFLIGHT_TOKEN);
+  ensureSyncTargetWritable(target.configPath);
+  return { ...target, original };
+}
+
+async function revokeTokenBestEffort(context: AuthControlContext, jti: string, reason: string): Promise<void> {
+  try {
+    await controlFetch(context, 'DELETE', `/auth/tokens/${encodeURIComponent(jti)}`, { reason });
+  } catch { /* 清理失败不掩盖原始错误 */ }
+}
+
+/**
+ * `--rotate`（或本地无明文但已有活跃记录）时的安全轮换：
+ *   1) 先向 :36910 签发一枚全新 dmc_（复制旧记录的 claims/scope）；
+ *   2) 写 .bak + 原子写新配置 + 更新本地 token 文件；
+ *   3) 只有新配置原子落盘成功后才吊销旧 dmc_；
+ * 若写配置失败：吊销刚签的新 Token，旧 Token 完好无损（绝不断供）。
+ */
+async function replaceActiveClientToken(
+  context: AuthControlContext,
+  target: SyncClientPreflight,
+  mcpUrl: string,
+  oldRecord: TokenRecord,
+): Promise<SyncClientOutcome> {
+  const { spec, configPath, detected, original } = target;
+
+  const claims: Record<string, unknown> = { ...oldRecord.claims };
+  delete claims.jti;
+  delete claims.tokenType;
+  const body: Record<string, unknown> = { tokenType: 'client', claims, scope: oldRecord.scope };
+  if (oldRecord.label !== undefined && oldRecord.label !== null) body.label = oldRecord.label;
+  const issued = await controlFetch(context, 'POST', '/auth/tokens', body) as { token: string; jti: string; token_hint: string };
+  if (!issued || typeof issued.token !== 'string' || !issued.token) throw new Error('控制面未返回 Token');
+
+  let nextText: string;
+  try {
+    nextText = buildClientConfigText(spec, original, mcpUrl, issued.token);
+  } catch (error) {
+    await revokeTokenBestEffort(context, issued.jti, 'sync-clients: 新配置生成失败，回滚新 Token');
+    throw error;
+  }
+
+  let configWritten = false;
+  let backup: { backupPath?: string } = {};
+  try {
+    backup = writeConfigWithBackup(configPath, nextText);
+    configWritten = true;
+    writeFileAtomic(localClientTokenPath(context.authDir, spec.clientId), `${issued.token}\n`, 0o600);
+  } catch (error) {
+    if (!configWritten) {
+      await revokeTokenBestEffort(context, issued.jti, 'sync-clients: 写配置失败，回滚新 Token');
+      throw new Error(`写配置失败，已吊销新 Token（旧 Token 保持有效）: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    throw new Error(`新配置已落盘但更新本地 Token 文件失败: ${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  try {
+    await controlFetch(context, 'DELETE', `/auth/tokens/${encodeURIComponent(oldRecord.jti)}`, {
+      reason: 'sync-clients: rotate 新配置已原子落盘，吊销旧 Token',
+    });
+  } catch (error) {
+    return {
+      client: spec.name, clientId: spec.clientId, configPath, detected,
+      action: detected ? 'updated' : 'created', changed: true, tokenAction: 'rotated',
+      jti: issued.jti, tokenHint: issued.token_hint, ...backup,
+      error: `新配置已生效但旧 Token 吊销失败: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+
+  return {
+    client: spec.name, clientId: spec.clientId, configPath, detected,
+    action: detected ? 'updated' : 'created', changed: true, tokenAction: 'rotated',
+    jti: issued.jti, tokenHint: issued.token_hint, ...backup,
+  };
+}
+
 async function syncOneClient(
   context: AuthControlContext,
-  spec: SyncClientSpec,
-  configPath: string,
-  detected: boolean,
+  target: SyncClientPreflight,
   mcpUrl: string,
   options: { dryRun: boolean; rotate: boolean },
 ): Promise<SyncClientOutcome> {
-  const original = detected ? fs.readFileSync(configPath, 'utf8') : undefined;
+  const { spec, configPath, detected, original } = target;
   const localToken = readLocalClientToken(context.authDir, spec.clientId);
   const listed = await controlFetch(context, 'GET',
     `/auth/tokens?tokenType=client&clientId=${encodeURIComponent(spec.clientId)}&includeRevoked=true`) as { items?: TokenRecord[] };
@@ -590,12 +1164,10 @@ async function syncOneClient(
   const active = items.filter(record => isActiveRecord(record, nowMs));
   const matched = localToken ? active.find(record => record.token_hash === sha256Hex(localToken)) : undefined;
 
-  let token: string | undefined;
-  let tokenAction: SyncClientOutcome['tokenAction'];
-  let jti: string | undefined;
-  let tokenHint: string | undefined;
-
   if (options.dryRun) {
+    let tokenAction: SyncClientOutcome['tokenAction'];
+    let jti: string | undefined;
+    let tokenHint: string | undefined;
     if (matched && !options.rotate) { tokenAction = 'would-reuse'; jti = matched.jti; tokenHint = matched.token_hint; }
     else if (active.length > 0) { tokenAction = 'would-rotate'; jti = (matched ?? active[0])!.jti; tokenHint = (matched ?? active[0])!.token_hint; }
     else tokenAction = 'would-issue';
@@ -607,42 +1179,55 @@ async function syncOneClient(
   }
 
   if (options.rotate && active.length > 0) {
-    const target = matched ?? active[0]!;
-    const rotated = await controlFetch(context, 'POST', `/auth/tokens/${encodeURIComponent(target.jti)}/rotate`, {}) as { token: string; jti: string; token_hint: string; rotated_at: string };
-    token = rotated.token; jti = rotated.jti; tokenHint = rotated.token_hint; tokenAction = 'rotated';
-  } else if (!options.rotate && matched) {
-    token = localToken; jti = matched.jti; tokenHint = matched.token_hint; tokenAction = 'reused';
-  } else if (active.length > 0) {
-    // 有活跃记录但本地没有可用明文副本（或显式 --rotate）：轮换同 jti 取回新明文。
-    const target = active[0]!;
-    const rotated = await controlFetch(context, 'POST', `/auth/tokens/${encodeURIComponent(target.jti)}/rotate`, {}) as { token: string; jti: string; token_hint: string; rotated_at: string };
-    token = rotated.token; jti = rotated.jti; tokenHint = rotated.token_hint; tokenAction = 'rotated';
-  } else {
-    const issued = await controlFetch(context, 'POST', '/auth/tokens', {
-      tokenType: 'client',
-      claims: { clientId: spec.clientId, clientKind: 'local-ide', issuer: 'local-cli' },
-      scope: { profile: 'trusted-full' },
-      label: `sync-clients:${spec.name}`,
-    }) as { token: string; jti: string; token_hint: string };
-    token = issued.token; jti = issued.jti; tokenHint = issued.token_hint; tokenAction = 'issued';
+    return replaceActiveClientToken(context, target, mcpUrl, matched ?? active[0]!);
   }
 
-  if (!token) throw new Error('控制面未返回 Token');
-  if (tokenAction !== 'reused') writeFileAtomic(path.join(context.authDir, 'clients', `${spec.clientId}.token`), `${token}\n`, 0o600);
-
-  const nextText = spec.json
-    ? upsertJsonDreammateNode(original, { url: mcpUrl, token, ...(spec.forceHttpType ? { type: 'http' } : {}) })
-    : upsertCodexDreammateConfig(original ?? '', mcpUrl, token);
-
-  if (original === nextText) {
-    return { client: spec.name, clientId: spec.clientId, configPath, detected, action: 'unchanged', changed: false, tokenAction, ...(jti ? { jti } : {}), ...(tokenHint ? { tokenHint } : {}) };
+  if (!options.rotate && matched) {
+    const token = localToken!;
+    const nextText = buildClientConfigText(spec, original, mcpUrl, token);
+    if (original === nextText) {
+      return {
+        client: spec.name, clientId: spec.clientId, configPath, detected,
+        action: 'unchanged', changed: false, tokenAction: 'reused',
+        jti: matched.jti, tokenHint: matched.token_hint,
+      };
+    }
+    const backup = writeConfigWithBackup(configPath, nextText);
+    return {
+      client: spec.name, clientId: spec.clientId, configPath, detected,
+      action: detected ? 'updated' : 'created', changed: true, tokenAction: 'reused',
+      jti: matched.jti, tokenHint: matched.token_hint, ...backup,
+    };
   }
-  const backup = writeConfigWithBackup(configPath, nextText);
-  return {
-    client: spec.name, clientId: spec.clientId, configPath, detected,
-    action: detected ? 'updated' : 'created', changed: true, tokenAction,
-    ...(jti ? { jti } : {}), ...(tokenHint ? { tokenHint } : {}), ...backup,
-  };
+
+  if (active.length > 0) {
+    // 有活跃记录但本地没有可用明文副本：走同样的安全轮换（先签新、写配置、后吊销旧）。
+    return replaceActiveClientToken(context, target, mcpUrl, active[0]!);
+  }
+
+  // 新建客户端：签发新 dmc_ → 写 .bak + 原子写新配置 + 写 0600 本地 token 文件。
+  // 写配置失败 → 立即 DELETE 刚签出的孤儿 Token。
+  const issued = await controlFetch(context, 'POST', '/auth/tokens', {
+    tokenType: 'client',
+    claims: { clientId: spec.clientId, clientKind: 'local-ide', issuer: 'local-cli' },
+    scope: { profile: 'trusted-full' },
+    label: `sync-clients:${spec.name}`,
+  }) as { token: string; jti: string; token_hint: string };
+  if (!issued || typeof issued.token !== 'string' || !issued.token) throw new Error('控制面未返回 Token');
+
+  const nextText = buildClientConfigText(spec, original, mcpUrl, issued.token);
+  try {
+    const backup = writeConfigWithBackup(configPath, nextText);
+    writeFileAtomic(localClientTokenPath(context.authDir, spec.clientId), `${issued.token}\n`, 0o600);
+    return {
+      client: spec.name, clientId: spec.clientId, configPath, detected,
+      action: detected ? 'updated' : 'created', changed: true, tokenAction: 'issued',
+      jti: issued.jti, tokenHint: issued.token_hint, ...backup,
+    };
+  } catch (error) {
+    await revokeTokenBestEffort(context, issued.jti, 'sync-clients: 写配置失败，自动清理孤儿 Token');
+    throw new Error(`写配置失败，已吊销刚签发的 Token: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 export async function syncClients(context: AuthControlContext, input: {
@@ -654,16 +1239,42 @@ export async function syncClients(context: AuthControlContext, input: {
   const rotate = input.rotate === true;
   const requested = input.clients;
   const outcomes: SyncClientOutcome[] = [];
+
+  const targets: SyncClientTarget[] = [];
   for (const spec of SYNC_CLIENT_SPECS) {
     if (requested && !requested.includes(spec.name)) continue;
     const configPath = path.join(home, ...spec.relativePath);
     const detected = fs.existsSync(configPath);
     if (!requested && !detected) continue;
+    targets.push({ spec, configPath, detected });
+  }
+
+  // ---- 阶段 1：预检（零副作用）--------------------------------------------------
+  // 任何目标配置读不了 / 语法不合法 / 无法安全定位更新点 → 立即中止：不签发也不轮换任何 Token。
+  const preflights: SyncClientPreflight[] = [];
+  const preflightErrors = new Map<string, string>();
+  for (const target of targets) {
+    try { preflights.push(preflightSyncTarget(target, mcpUrl)); }
+    catch (error) { preflightErrors.set(target.spec.name, error instanceof Error ? error.message : String(error)); }
+  }
+  if (preflightErrors.size > 0) {
+    for (const target of targets) {
+      outcomes.push({
+        client: target.spec.name, clientId: target.spec.clientId, configPath: target.configPath, detected: target.detected,
+        action: 'error', changed: false, tokenAction: 'none',
+        error: preflightErrors.get(target.spec.name) ?? '预检未通过，已中止（未签发或轮换任何 Token）',
+      });
+    }
+    return { ok: false, dryRun, home, mcpUrl, authDir: context.authDir, changed: 0, clients: outcomes };
+  }
+
+  // ---- 阶段 2：提交 ------------------------------------------------------------
+  for (const target of preflights) {
     try {
-      outcomes.push(await syncOneClient(context, spec, configPath, detected, mcpUrl, { dryRun, rotate }));
+      outcomes.push(await syncOneClient(context, target, mcpUrl, { dryRun, rotate }));
     } catch (error) {
       outcomes.push({
-        client: spec.name, clientId: spec.clientId, configPath, detected,
+        client: target.spec.name, clientId: target.spec.clientId, configPath: target.configPath, detected: target.detected,
         action: 'error', changed: false, tokenAction: 'none',
         error: error instanceof Error ? error.message : String(error),
       });

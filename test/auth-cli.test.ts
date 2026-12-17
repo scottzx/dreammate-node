@@ -15,7 +15,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { getAccessControlAuthStore, startAccessControl } from '../src/access-server.js';
 import { runAccessCli } from '../src/access-cli.js';
-import { resolveAutoAuthToken, runAuthCli, upsertCodexDreammateConfig } from '../src/auth-cli.js';
+import { resolveAutoAuthToken, runAuthCli, upsertCodexDreammateConfig, upsertJsonDreammateNode } from '../src/auth-cli.js';
 import { AuthStore } from '../src/auth-store.js';
 import { ServiceRegistry } from '../src/registry.js';
 import { createAgent, getAgentAuthStore } from '../src/server.js';
@@ -485,6 +485,271 @@ test('JSON 配置保留字段 / Codex TOML 三种 http_headers 结构（inline�
   const created = upsertCodexDreammateConfig('model = "x"\n', 'http://new/mcp', 'dmc_new');
   assert.ok(created.includes('[mcp_servers.dreammate-node]'));
   assert.ok(created.includes('http_headers = { Authorization = "Bearer dmc_new" }'));
+});
+
+// ---------------------------------------------------------------------------
+// Phase B-1 Fix-3 回归：M12 TOML 词法级编辑 / S4 JSON 精准写回 / rotate 预检
+// ---------------------------------------------------------------------------
+
+test('Codex TOML 回归：http_headers inline table 行尾注释保留、无重复 http_headers', () => {
+  const source = [
+    '[mcp_servers.dreammate-node]',
+    'url = "http://old/mcp"',
+    'http_headers = { X-Foo = "1" } # keep comment',
+    '',
+  ].join('\n');
+  const out = upsertCodexDreammateConfig(source, 'http://new/mcp', 'dmc_new');
+  assert.ok(out.includes('X-Foo = "1"'), '同行其他 header 键保留');
+  assert.ok(out.includes('# keep comment'), '行尾注释保留');
+  assert.ok(out.includes('Authorization = "Bearer dmc_new"'));
+  assert.equal(out.match(/^http_headers\s*=/gm)?.length, 1, '绝不能重复插入第二个 http_headers 键');
+  assert.equal(out.split('\n').filter(line => line.includes('http_headers')).length, 1);
+  assert.equal(out.includes('Bearer old'), false);
+});
+
+test('Codex TOML 回归：多行字符串里的伪 [mcp_servers.dreammate-node] 不被误改', () => {
+  const source = [
+    'notes = """',
+    '[mcp_servers.dreammate-node]',
+    'url = "http://evil/mcp"',
+    'http_headers = { Authorization = "Bearer evil" }',
+    '"""',
+    '',
+    '[mcp_servers.dreammate-node]',
+    'url = "http://old/mcp"',
+    'http_headers = { Authorization = "Bearer old" }',
+    '',
+  ].join('\n');
+  const out = upsertCodexDreammateConfig(source, 'http://new/mcp', 'dmc_new');
+  // 多行字符串内部逐字保留，不能被当作真的配置节。
+  assert.ok(out.includes('notes = """\n[mcp_servers.dreammate-node]\nurl = "http://evil/mcp"\nhttp_headers = { Authorization = "Bearer evil" }\n"""'));
+  assert.equal(out.match(/Bearer evil/g)?.length, 1);
+  assert.equal(out.match(/url = "http:\/\/new\/mcp"/g)?.length, 1);
+  assert.equal(out.match(/Bearer dmc_new/g)?.length, 1);
+  assert.equal(out.includes('Bearer old'), false);
+
+  // 多行 literal 字符串（'''...'''）同理。
+  const literal = [
+    "notes = '''",
+    '[mcp_servers.dreammate-node]',
+    "url = 'http://evil/mcp'",
+    "'''",
+    '',
+    '[mcp_servers.dreammate-node]',
+    "url = 'http://old/mcp'",
+    "http_headers = { Authorization = 'Bearer old' }",
+    '',
+  ].join('\n');
+  const literalOut = upsertCodexDreammateConfig(literal, 'http://new/mcp', 'dmc_new');
+  assert.ok(literalOut.includes("notes = '''\n[mcp_servers.dreammate-node]\nurl = 'http://evil/mcp'\n'''"));
+  assert.equal(literalOut.match(/Bearer dmc_new/g)?.length, 1);
+
+  // 只有伪 section（没有真的 dreammate-node 节）时，应在末尾新建真节，伪 section 原样保留。
+  const pseudoOnly = [
+    'notes = """',
+    '[mcp_servers.dreammate-node]',
+    'url = "http://evil/mcp"',
+    '"""',
+    '',
+  ].join('\n');
+  const appended = upsertCodexDreammateConfig(pseudoOnly, 'http://new/mcp', 'dmc_new');
+  assert.ok(appended.includes('notes = """\n[mcp_servers.dreammate-node]\nurl = "http://evil/mcp"\n"""'));
+  assert.equal(appended.split('\n').filter(line => line === '[mcp_servers.dreammate-node]').length, 2, '一行在字符串内、一行是新建节');
+  assert.ok(appended.includes('http_headers = { Authorization = "Bearer dmc_new" }'));
+});
+
+test('Codex TOML 回归：带引号 section 头、http_headers 子表与转义字符串', () => {
+  const quoted = [
+    '[mcp_servers."dreammate-node"]',
+    'url = "http://old/mcp"',
+    'http_headers = { "X-Custom" = "keep", Authorization = "Bearer old" } # quoted',
+    '',
+  ].join('\n');
+  const quotedOut = upsertCodexDreammateConfig(quoted, 'http://new/mcp', 'dmc_new');
+  assert.ok(quotedOut.includes('"X-Custom" = "keep"'));
+  assert.ok(quotedOut.includes('# quoted'));
+  assert.ok(quotedOut.includes('Authorization = "Bearer dmc_new"'));
+
+  const sub = [
+    '[mcp_servers.dreammate-node]',
+    'url = "http://old/mcp"',
+    '',
+    '[mcp_servers."dreammate-node".http_headers]',
+    'X-Other = "yes"',
+    '',
+  ].join('\n');
+  const subOut = upsertCodexDreammateConfig(sub, 'http://new/mcp', 'dmc_new');
+  assert.ok(subOut.includes('X-Other = "yes"'));
+  assert.ok(subOut.includes('Authorization = "Bearer dmc_new"'));
+
+  // 单行字符串里的转义引号/括号不能被当成语法结构；行尾注释里的 [section] 也不能。
+  const escaped = [
+    '[mcp_servers.dreammate-node]',
+    'url = "http://old/mcp"',
+    'note = "escape \\" ] and [not a section] # not a comment"',
+    '# [mcp_servers.dreammate-node] 注释里的伪表头',
+    'http_headers = { Authorization = "Bearer old" }',
+    '',
+  ].join('\n');
+  const escapedOut = upsertCodexDreammateConfig(escaped, 'http://new/mcp', 'dmc_new');
+  assert.ok(escapedOut.includes('note = "escape \\" ] and [not a section] # not a comment"'));
+  assert.equal(escapedOut.match(/http_headers = \{ Authorization = "Bearer dmc_new" \}/g)?.length, 1);
+});
+
+test('Codex TOML 回归：异常结构 fail-closed（重复 http_headers 不写出损坏配置）', () => {
+  const duplicated = [
+    '[mcp_servers.dreammate-node]',
+    'url = "http://old/mcp"',
+    'http_headers = { Authorization = "Bearer a" }',
+    'http_headers = { Authorization = "Bearer b" }',
+    '',
+  ].join('\n');
+  assert.throws(() => upsertCodexDreammateConfig(duplicated, 'http://new/mcp', 'dmc_new'));
+
+  const conflict = [
+    '[mcp_servers.dreammate-node]',
+    'url = "http://old/mcp"',
+    'http_headers = { Authorization = "Bearer a" }',
+    '',
+    '[mcp_servers.dreammate-node.http_headers]',
+    'Authorization = "Bearer b"',
+    '',
+  ].join('\n');
+  assert.throws(() => upsertCodexDreammateConfig(conflict, 'http://new/mcp', 'dmc_new'));
+
+  const unbalanced = [
+    '[mcp_servers.dreammate-node]',
+    'url = "http://old/mcp"',
+    'http_headers = { Authorization = "Bearer a"',
+    '',
+  ].join('\n');
+  assert.throws(() => upsertCodexDreammateConfig(unbalanced, 'http://new/mcp', 'dmc_new'));
+});
+
+test('S4 回归：JSON 配置含无关大整数（9007199254740993）时精准写回不破坏字面量', () => {
+  const source = [
+    '{',
+    '  "theme": "dark",',
+    '  "bigId": 9007199254740993,',
+    '  "mcpServers": {',
+    '    "keep-me": { "command": "x" },',
+    '    "dreammate-node": { "url": "http://old/mcp", "headers": { "Authorization": "Bearer old" } }',
+    '  }',
+    '}',
+    '',
+  ].join('\n');
+  const out = upsertJsonDreammateNode(source, { url: 'http://new/mcp', token: 'dmc_new' });
+  assert.ok(out.includes('9007199254740993'), '必须保留原始大整数字面量');
+  assert.equal(out.includes('9007199254740992'), false);
+  assert.ok(out.includes('"theme": "dark"'), '无关字段逐字保留');
+  assert.ok(out.includes('"keep-me": { "command": "x" }'));
+  const parsed = JSON.parse(out) as { theme: string; mcpServers: Record<string, any> };
+  assert.equal(parsed.theme, 'dark');
+  assert.equal(parsed.mcpServers['dreammate-node'].headers.Authorization, 'Bearer dmc_new');
+  assert.equal(parsed.mcpServers['dreammate-node'].url, 'http://new/mcp');
+  assert.equal(JSON.parse(out).bigId, 9007199254740992, 'JSON.parse 精度损失只发生在读端，文本字面量未被改写');
+
+  // 没有 mcpServers 时安全插入（同样不重排无关字段）。
+  const inserted = upsertJsonDreammateNode('{\n  "bigId": 9007199254740993\n}\n', { url: 'http://new/mcp', token: 'dmc_new' });
+  assert.ok(inserted.includes('9007199254740993'));
+  assert.equal((JSON.parse(inserted) as any).mcpServers['dreammate-node'].headers.Authorization, 'Bearer dmc_new');
+});
+
+test('auth sync-clients --rotate 预检失败：配置损坏或目录只读时旧 Token 保持有效、无孤儿新 Token', async () => {
+  const env = await startControl();
+  const syncHome = makeSyncHome();
+  try {
+    const first = await runAuth(withCommon(env, ['sync-clients', '--home', syncHome.home]));
+    assert.equal(first.code, 0, first.stderr);
+    const oldTokens: Record<string, string> = {
+      'codex-cli': readToken(env.authDir, 'codex-cli'),
+      'claude-code': readToken(env.authDir, 'claude-code'),
+      'antigravity': readToken(env.authDir, 'antigravity'),
+      'pi-standalone': readToken(env.authDir, 'pi-standalone'),
+    };
+    const beforeJtis = env.store.listTokens({ tokenType: 'client' }).map(record => record.jti).sort();
+    const claudeSnapshot = fs.readFileSync(syncHome.claudePath, 'utf8');
+
+    // (a) 配置文件损坏：JSON 语法非法 → 预检阶段中止，不签发也不轮换。
+    writeFile(syncHome.claudePath, '{ "mcpServers": { "dreammate-node": ');
+    const broken = await runAuth(withCommon(env, ['sync-clients', '--home', syncHome.home, '--rotate']));
+    assert.equal(broken.code, 1);
+    assert.equal(broken.json.ok, false);
+    for (const [clientId, token] of Object.entries(oldTokens)) {
+      assert.equal(env.store.verifyDataToken(token).ok, true, `${clientId} 旧 Token 必须保持有效`);
+    }
+    assert.deepEqual(env.store.listTokens({ tokenType: 'client' }).map(record => record.jti).sort(), beforeJtis, '不得残留孤儿新 Token');
+    assert.equal(env.store.listTokens({ tokenType: 'client', includeRevoked: true }).length, 4, '不得新增任何 Token 记录');
+    writeFile(syncHome.claudePath, claudeSnapshot);
+
+    // (b) 目录只读：原子写不可能成功 → 预检阶段发现并中止，旧 Token 依旧有效。
+    const codexDir = path.dirname(syncHome.codexPath);
+    fs.chmodSync(codexDir, 0o555);
+    let readOnly: CapturedAuth;
+    try {
+      readOnly = await runAuth(withCommon(env, ['sync-clients', '--home', syncHome.home, '--rotate']));
+    } finally {
+      fs.chmodSync(codexDir, 0o755);
+    }
+    assert.equal(readOnly.code, 1);
+    assert.equal(readOnly.json.ok, false);
+    for (const [clientId, token] of Object.entries(oldTokens)) {
+      assert.equal(env.store.verifyDataToken(token).ok, true, `${clientId} 旧 Token 必须保持有效（目录只读）`);
+    }
+    assert.deepEqual(env.store.listTokens({ tokenType: 'client' }).map(record => record.jti).sort(), beforeJtis);
+    assert.equal(env.store.listTokens({ tokenType: 'client', includeRevoked: true }).length, 4);
+
+    // 预检失败恢复后，正常 --rotate 依旧成功：新 Token 生效、旧 Token 吊销。
+    const ok = await runAuth(withCommon(env, ['sync-clients', '--home', syncHome.home, '--rotate']));
+    assert.equal(ok.code, 0, ok.stderr);
+    const nextCodex = readToken(env.authDir, 'codex-cli');
+    assert.notEqual(nextCodex, oldTokens['codex-cli']);
+    assert.equal(env.store.verifyDataToken(oldTokens['codex-cli']).ok, false);
+    assert.equal(env.store.verifyDataToken(nextCodex).ok, true);
+  } finally {
+    await env.close();
+    fs.rmSync(syncHome.home, { recursive: true, force: true });
+  }
+});
+
+test('auth sync-clients --rotate 写配置失败：吊销新 Token、旧 Token 完好无损（不断供）', async () => {
+  const env = await startControl();
+  const syncHome = makeSyncHome();
+  try {
+    const first = await runAuth(withCommon(env, ['sync-clients', '--home', syncHome.home]));
+    assert.equal(first.code, 0, first.stderr);
+    const oldTokens: Record<string, string> = {
+      'codex-cli': readToken(env.authDir, 'codex-cli'),
+      'claude-code': readToken(env.authDir, 'claude-code'),
+      'antigravity': readToken(env.authDir, 'antigravity'),
+      'pi-standalone': readToken(env.authDir, 'pi-standalone'),
+    };
+    const beforeJtis = env.store.listTokens({ tokenType: 'client' }).map(record => record.jti).sort();
+    const originalRename = fs.renameSync;
+    (fs as unknown as { renameSync: typeof fs.renameSync }).renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
+      // 只模拟配置文件临时文件 rename 失败；AuthStore 内部写 tokens.json 仍走真实写。
+      if (String(to).includes('.codex')) throw new Error('simulated disk failure');
+      return originalRename(from, to);
+    }) as typeof fs.renameSync;
+    let failed: CapturedAuth;
+    try {
+      failed = await runAuth(withCommon(env, ['sync-clients', '--home', syncHome.home, '--rotate', '--clients', 'codex']));
+    } finally {
+      (fs as unknown as { renameSync: typeof fs.renameSync }).renameSync = originalRename;
+    }
+    assert.equal(failed.code, 1);
+    assert.equal(failed.json.ok, false);
+    for (const [clientId, token] of Object.entries(oldTokens)) {
+      assert.equal(env.store.verifyDataToken(token).ok, true, `${clientId} 旧 Token 必须保持有效`);
+    }
+    // 新签发的 Token 已被吊销：活跃记录还是原来的四个 jti。
+    assert.deepEqual(env.store.listTokens({ tokenType: 'client' }).map(record => record.jti).sort(), beforeJtis);
+    assert.equal(env.store.listTokens({ tokenType: 'client', includeRevoked: true }).length, 5, '新 Token 记录已被吊销（不残留活跃孤儿）');
+    assert.equal(env.store.listTokens({ tokenType: 'client', includeRevoked: true }).filter(record => record.revoked_at).length, 1);
+  } finally {
+    await env.close();
+    fs.rmSync(syncHome.home, { recursive: true, force: true });
+  }
 });
 
 // ---------------------------------------------------------------------------
