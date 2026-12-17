@@ -247,3 +247,75 @@ test('SHOULD #4：dreammate_inspect 目录模式对 @client 先经 pruneServiceF
   assert.ok(!data.skills?.includes('secret-skill'), '不在 skillScope 的技能必须被裁剪');
   void t;
 });
+
+// ---------------------------------------------------------------------------
+// Fix-R4 — 终审最后 2 行热修回归
+// ---------------------------------------------------------------------------
+
+test('Fix-R4 MUST：仅开 enforcePublicAccess（无 authStore/authDir）时伪造 Bearer dmc_ 访问 /health 与 /services 均返回 401', async t => {
+  const dir = tempDir('dreammate-r4-noauth-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const statePath = path.join(dir, 'access.json');
+  const state = defaultAccessState();
+  state.public_access.enabled = true;
+  writeAccessState(state, statePath);
+
+  const registry = new ServiceRegistry({ storagePath: false });
+  registry.register({ id: 'svc', name: 'Svc', port: 9, sharing: 'local', methods: {} });
+  // 刻意不传 authStore / authDir / enforceTokenAuth：authEnabled=false，authStore 必为 undefined。
+  const agent = createAgent({
+    registry, mcpSources: { storagePath: false },
+    enforcePublicAccess: true, trustedProxyIps: ['127.0.0.1'], accessStatePath: statePath,
+  });
+  await new Promise<void>(resolve => agent.server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${(agent.server.address() as AddressInfo).port}`;
+  t.after(async () => {
+    await new Promise<void>(resolve => { agent.server.close(() => resolve()); agent.server.closeAllConnections(); });
+    await agent.mcpSources.stop();
+  });
+
+  assert.equal(agent.authStore, undefined, '本用例必须处于未启用 authStore 的场景');
+  const publicHeaders = { 'x-forwarded-for': '203.0.113.7', ...bearer(forgedToken('r4')) };
+  for (const endpoint of ['/health', '/services']) {
+    const response = await fetch(`${base}${endpoint}`, { headers: publicHeaders });
+    assert.equal(response.status, 401,
+      `公网非可信 IP 携带伪造 dmc_ Bearer 访问 ${endpoint} 必须返回 401，不得绕过 decidePublicAccess 返回 200`);
+    assert.equal((await jsonOf(response)).error, '公网访问需要有效 token');
+  }
+});
+
+test('Fix-R4 SHOULD：dreammate_inspect 在 allowedNodes 仅含 @client 时，真实无 node 字段的私有服务正常返回且仍裁剪 skills', async t => {
+  // 真实 privateSource.get(serviceId) 不携带 .node / .gateway_url。
+  const service = {
+    id: 'private-svc-r4', name: 'Private R4', execution: 'http' as const, port: 9,
+    registeredAt: new Date().toISOString(), liveness: 'unknown' as const, failures: 0,
+    methods: { get: { description: 'read', parameters: { type: 'object' } } },
+    skills: [
+      { name: 'public-skill', description: '公开', sop: '公开技能', visibilityScope: 'global' },
+      { name: 'secret-skill', description: '内部', sop: '内部技能', visibilityScope: 'internal' },
+    ],
+    metadata: { client_private: true },
+  };
+  const privateMcpSources: PrivateMcpSources = {
+    list: () => [service],
+    get: id => id === service.id ? service : undefined,
+    describe: async () => ({ method: 'get', details: service.methods.get }),
+    invoke: async () => ({ status: 200, data: {} }),
+    stop: async () => {},
+  };
+  const result = await callDreammateTool('dreammate_inspect', { node: '@client', service_id: 'private-svc-r4' }, {
+    agentUrl: 'http://127.0.0.1:1',
+    privateMcpSources,
+    authContext: stdioContext(scope({
+      allowedNodes: ['@client'], allowedServices: ['private-svc-r4'],
+      allowedMethods: ['private-svc-r4:get'], allowedMcpTools: ['dreammate_inspect'],
+      skillScope: { allowedScopes: ['global'] },
+    })),
+  });
+  assert.equal(result.isError, undefined, JSON.stringify(result.structuredContent ?? result.content));
+  const text = result.content[0]?.type === 'text' ? result.content[0].text : '{}';
+  const data = JSON.parse(text) as { skills?: string[] };
+  assert.ok(data.skills?.includes('public-skill'), '允许的技能应保留');
+  assert.ok(!data.skills?.includes('secret-skill'), '不在 skillScope 的技能必须被裁剪');
+  void t;
+});

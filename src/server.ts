@@ -735,7 +735,7 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
             // TOKEN_EXPIRED / TOKEN_REVOKED，并在审计里落下完整的 jti/clientId/sessionId/jobId/attemptId。
             let phaseBCredential = false;
             let validRemotePhaseB = false;
-            if (!local && !snapshot.corrupt && snapshot.public_access.enabled && presented) {
+            if (authStore && !local && !snapshot.corrupt && snapshot.public_access.enabled && presented) {
               if (isPhaseBPresentedCredential(presented)) {
                 const candidate = authStore?.verifyDataToken(presented);
                 validRemotePhaseB = Boolean(candidate?.ok && isRemotePhaseBCredential(candidate.record));

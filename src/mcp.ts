@@ -1533,7 +1533,15 @@ async function callDreammateToolInternal(
 
           service = (await res.json()) as RegisteredService;
         }
-        const scopedService = inspectScope ? pruneServiceForScope(service, inspectScope, agentUrl) : undefined;
+        // Fix-R4：privateSource.get / 远端 GET /services/:id 都不保证带 node / gateway_url。
+        // 缺失时按本次请求的实际节点补齐，否则 serviceNodeForScope 会误回退为 'localhost'，
+        // 令仅放行 @client 或某远端节点（不含 localhost）的 Scope 被误拒。
+        const scopeService: ScopeService = {
+          ...service,
+          node: (service as ScopeService).node ?? (node === '@client' ? '@client' : node),
+          gateway_url: (service as ScopeService).gateway_url ?? (targetUrl || undefined),
+        };
+        const scopedService = inspectScope ? pruneServiceForScope(scopeService, inspectScope, agentUrl) : undefined;
         if (inspectScope && !scopedService) {
           return scopeDeniedResult(`服务 ${serviceId} 不在 allowedServices 白名单`);
         }
