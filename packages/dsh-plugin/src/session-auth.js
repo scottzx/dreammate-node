@@ -103,16 +103,45 @@ export function resolveSessionAuthOptions(input = {}, env = process.env) {
   const issuerTokenPath = configuredTokenPath
     ? configuredTokenPath.replace(/^~(?=$|[\\/])/, os.homedir())
     : path.join(os.homedir(), '.1agents', 'auth', 'issuer.token');
+  const configuredCachePath = nonEmptyString(input.sessionTokenCachePath)
+    ?? nonEmptyString(env?.DREAMMATE_SESSION_TOKEN_CACHE_PATH);
+  const sessionTokenCachePath = input.sessionTokenCachePath === false
+    ? undefined
+    : configuredCachePath
+      ? configuredCachePath.replace(/^~(?=$|[\\/])/, os.homedir())
+      : path.join(path.dirname(issuerTokenPath), 'dsh-session-tokens.json');
   const requestTimeoutMs = input.requestTimeoutMs === undefined ? 10_000 : input.requestTimeoutMs;
   if (!Number.isSafeInteger(requestTimeoutMs) || requestTimeoutMs < 1) {
     throw new Error('requestTimeoutMs 必须是正整数');
   }
-  return { accessUrl, issuerToken, issuerTokenPath, requestTimeoutMs, env };
+  return { accessUrl, issuerToken, issuerTokenPath, sessionTokenCachePath, requestTimeoutMs, env };
 }
 
 function cloneScope(scope) {
   // TokenScope 是纯 JSON 结构；JSON 往返足以做深拷贝（也保证不修改调用方对象）。
   return scope === undefined ? undefined : JSON.parse(JSON.stringify(scope));
+}
+
+function hasWildcardPattern(pattern) {
+  return typeof pattern === 'string' && pattern.includes('*');
+}
+
+/**
+ * readOnly 硬锁（M3/M10）：readOnly: true 时，授权只应依赖服务契约显式 readOnly:true 或精确方法白名单。
+ * 宽泛通配的 allowedMethods（例如 ['*']）会命中 explicitlyAllowed 从而绕过 readOnly fail-closed，
+ * 必须剥离；trusted-full 预设在 readOnly 下一律降级 restricted。
+ * 就地修改传入的 scope（调用方必须传入深拷贝）。
+ */
+export function enforceReadOnlyScope(scope) {
+  if (!scope || typeof scope !== 'object') return scope;
+  scope.readOnly = true;
+  if (scope.profile === 'trusted-full') scope.profile = 'restricted';
+  if (Array.isArray(scope.allowedMethods)) {
+    const exact = scope.allowedMethods.filter(item => typeof item === 'string' && !hasWildcardPattern(item));
+    if (exact.length > 0) scope.allowedMethods = exact;
+    else delete scope.allowedMethods;
+  }
+  return scope;
 }
 
 /**
@@ -175,6 +204,7 @@ export function errorCodeFromPayload(payload) {
 /** tools/call 的 CallToolResult.isError 里的 error_code（SCOPE_DENIED 等，存于 structuredContent 或 text JSON）。 */
 export function toolResultErrorCode(result) {
   if (!result || typeof result !== 'object') return undefined;
+  if (typeof result.error_code === 'string') return result.error_code;
   const structured = result.structuredContent;
   if (structured && typeof structured === 'object' && typeof structured.error_code === 'string') {
     return structured.error_code;
@@ -224,6 +254,10 @@ export function parseMcpHttpResponseBody(text, contentType) {
  */
 export async function callDreammateMcpToolHttp(input) {
   const serviceUrl = new URL(input.serviceUrl);
+  // M9：本地 dms_/dmt_ Token 绝不发往非回环网关（防误用/误配置泄露）。
+  if (!isLoopbackHttpUrl(serviceUrl)) {
+    throw new DreammateAuthError('NON_LOOPBACK_SERVICE_URL', `拒绝向非回环地址发送本地会话 Token: ${serviceUrl.origin}`);
+  }
   const url = new URL(serviceUrl.href);
   url.pathname = '/mcp';
   url.search = '';
@@ -303,6 +337,60 @@ export class DreammateSessionAuthService {
     /** jobId -> Set<jti>：仅做本地审计/清理用。 */
     this.taskTokens = new Map();
     this.nextRequestId = 1;
+    this.#restoreTokenCache();
+  }
+
+  // ---------------------------------------------------------------------
+  // DSH 宿主侧 0600 会话缓存（插件重载后零 rotate 复用同一枚活跃 dms_）
+  // ---------------------------------------------------------------------
+
+  #restoreTokenCache() {
+    const file = this.options.sessionTokenCachePath;
+    if (!file) return;
+    let parsed;
+    try {
+      const stat = fs.statSync(file);
+      if (!stat.isFile() || (stat.mode & 0o077) !== 0) return; // 权限过宽的缓存绝不信任
+      parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    } catch {
+      return;
+    }
+    if (!parsed || typeof parsed !== 'object' || parsed.version !== 1 || !parsed.tokens
+      || typeof parsed.tokens !== 'object' || Array.isArray(parsed.tokens)) return;
+    if (typeof parsed.accessUrl === 'string' && parsed.accessUrl !== this.accessUrl) return;
+    for (const [sessionId, record] of Object.entries(parsed.tokens)) {
+      if (!sessionId || !record || typeof record !== 'object') continue;
+      if (typeof record.jti !== 'string' || !record.jti) continue;
+      if (typeof record.token !== 'string' || !record.token.startsWith('dms_')) continue;
+      this.cache.set(sessionId, { jti: record.jti, token: record.token, sessionId });
+    }
+  }
+
+  #persistTokenCache() {
+    const file = this.options.sessionTokenCachePath;
+    if (!file) return;
+    const tokens = {};
+    for (const [sessionId, cached] of this.cache) {
+      if (!cached || typeof cached.jti !== 'string' || typeof cached.token !== 'string') continue;
+      tokens[sessionId] = { sessionId, jti: cached.jti, token: cached.token };
+    }
+    const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(temporary, JSON.stringify({ version: 1, accessUrl: this.accessUrl, tokens }),
+        { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      fs.chmodSync(temporary, 0o600);
+      fs.renameSync(temporary, file);
+      try { fs.chmodSync(file, 0o600); } catch { /* 已有权限由落盘写入保证 */ }
+    } catch {
+      try { fs.unlinkSync(temporary); } catch { /* 清理失败不影响内存缓存 */ }
+    }
+  }
+
+  #forgetCachedSession(sessionId) {
+    const removed = this.cache.delete(sessionId);
+    if (removed) this.#persistTokenCache();
+    return removed;
   }
 
   // ---------------------------------------------------------------------
@@ -386,32 +474,51 @@ export class DreammateSessionAuthService {
     try {
       result = await this.requestControl('POST', '/auth/tokens/ensure-session', body);
     } catch (error) {
-      if (error instanceof DreammateAuthError && error.code === 'TOKEN_REVOKED') this.revokedSessions.add(sessionId);
+      if (error instanceof DreammateAuthError && error.code === 'TOKEN_REVOKED') {
+        this.revokedSessions.add(sessionId);
+        this.#forgetCachedSession(sessionId);
+      }
       throw error;
     }
     let token = typeof result?.token === 'string' ? result.token : undefined;
     if (!token) {
       const cached = this.cache.get(sessionId);
-      if (cached && cached.jti === result.jti) {
-        token = cached.token;
-      } else {
-        // 活跃 jti 在控制面已持久化（例如 DSH 重启后本地 Map 为空）→ 轮换拿一次新明文。
-        const rotated = await this.requestControl('POST', `/auth/tokens/${encodeURIComponent(result.jti)}/rotate`, { graceSec: 0 });
-        token = rotated?.token;
-      }
+      if (cached && cached.jti === result.jti) token = cached.token;
     }
-    if (typeof token !== 'string' || !token) throw new DreammateAuthError('TOKEN_MISSING', '控制面未返回 dms_ 明文');
+    if (typeof token !== 'string' || !token) {
+      // M11：绝不静默 rotate（会立刻作废其他持有者手里的 dms_）；插件重载应命中 0600 会话缓存。
+      throw new DreammateAuthError(
+        'TOKEN_PLAINTEXT_UNAVAILABLE',
+        `会话 ${sessionId} 的活跃 dms_ 没有本地明文缓存；拒绝静默 rotate`,
+      );
+    }
     this.cache.set(sessionId, { jti: result.jti, token, sessionId });
+    this.#persistTokenCache();
     this.revokedSessions.delete(sessionId);
     return { jti: result.jti, created: result.created === true };
   }
 
-  /** 若该 sessionId 尚未建账（无本地活跃缓存）→ 静默 no-op；否则 PATCH 原地热更新 Scope。 */
+  /**
+   * 若本地缓存未命中，先向 :36910 查询 `GET /auth/tokens?sessionId=<id>&tokenType=session`，
+   * 取未吊销、未过期的活跃记录 jti 再 PATCH 原地热更新 Scope（M11：插件重载后仍生效）。
+   * 确实没有活跃记录才返回 { updated: false }。
+   */
   async updateScope(sessionId, scope) {
-    const cached = this.cache.get(sessionId);
-    if (!cached) return { updated: false };
-    await this.requestControl('PATCH', `/auth/tokens/${encodeURIComponent(cached.jti)}/scope`, { scope });
-    return { updated: true, jti: cached.jti };
+    if (typeof sessionId !== 'string' || !sessionId) throw new Error('sessionId 必填');
+    if (this.revokedSessions.has(sessionId)) return { updated: false };
+    let jti = this.cache.get(sessionId)?.jti;
+    if (!jti) {
+      const query = new URLSearchParams({ sessionId, tokenType: 'session' }).toString();
+      const listed = await this.requestControl('GET', `/auth/tokens?${query}`);
+      const items = Array.isArray(listed?.items) ? listed.items : [];
+      const now = Date.now();
+      const active = items.find(record => record && typeof record.jti === 'string' && !record.revoked_at
+        && (record.expires_at === null || record.expires_at === undefined || Date.parse(record.expires_at) > now));
+      jti = active?.jti;
+      if (!jti) return { updated: false };
+    }
+    await this.requestControl('PATCH', `/auth/tokens/${encodeURIComponent(jti)}/scope`, { scope });
+    return { updated: true, jti };
   }
 
   /** 幂等按 sessionId 吊销并清本地缓存 + 本地封禁。 */
@@ -422,6 +529,7 @@ export class DreammateSessionAuthService {
       ...(reason !== undefined ? { reason } : {}),
     });
     this.cache.delete(sessionId);
+    this.#persistTokenCache();
     this.revokedSessions.add(sessionId);
     return { revokedCount: Number(result?.revokedCount) || 0 };
   }
@@ -443,9 +551,14 @@ export class DreammateSessionAuthService {
     const result = await this.requestControl('DELETE', `/auth/tokens/${encodeURIComponent(jti)}`, {
       ...(reason !== undefined ? { reason } : {}),
     });
+    let removed = false;
     for (const [sessionId, cached] of this.cache) {
-      if (cached.jti === jti) this.cache.delete(sessionId);
+      if (cached.jti === jti) {
+        this.cache.delete(sessionId);
+        removed = true;
+      }
     }
+    if (removed) this.#persistTokenCache();
     return { revoked: result?.revoked === true, revokedAt: result?.revoked_at };
   }
 
@@ -496,10 +609,12 @@ export class DreammateSessionAuthService {
     if (code === 'TOKEN_REVOKED') {
       this.cache.delete(sessionId);
       this.revokedSessions.add(sessionId);
+      this.#persistTokenCache();
       return;
     }
     if (code === 'TOKEN_INVALID' || code === 'TOKEN_EXPIRED') {
       this.cache.delete(sessionId);
+      this.#persistTokenCache();
     }
   }
 
@@ -542,6 +657,7 @@ export class DreammateSessionAuthService {
       ? buildLazySessionScope({ cwd: nonEmptyString(input.projectRoot) })
       : cloneScope(input.scope);
     if (input.sandboxMode === 'read-only') baseScope.readOnly = true;
+    if (baseScope.readOnly === true) enforceReadOnlyScope(baseScope);
 
     const claims = {
       sessionId,
@@ -574,6 +690,11 @@ export class DreammateSessionAuthService {
    */
   async resolveForAcpContext(context) {
     const execution = context?.execution;
+    const executionScope = execution?.scope !== undefined ? cloneScope(execution.scope) : undefined;
+    const sandboxReadOnly = execution?.sandboxMode === 'read-only';
+    if (executionScope !== undefined && (sandboxReadOnly || executionScope.readOnly === true)) {
+      enforceReadOnlyScope(executionScope);
+    }
     if (execution && typeof execution === 'object' && nonEmptyString(execution.jobId)) {
       const issued = await this.issueTaskToken({
         jobId: execution.jobId,
@@ -585,14 +706,15 @@ export class DreammateSessionAuthService {
         roleLayer: execution.roleLayer ?? 'L3',
         projectRoot: execution.projectRoot ?? context?.cwd,
         sandboxMode: execution.sandboxMode,
-        scope: execution.scope,
+        scope: executionScope,
       });
       return { token: issued.token, jti: issued.jti, tokenType: 'task', scope: issued.scope };
     }
     const sessionId = nonEmptyString(context?.sessionId) ?? nonEmptyString(execution?.originSessionId);
     if (!sessionId) return undefined;
     const cwd = nonEmptyString(execution?.projectRoot) ?? nonEmptyString(context?.cwd);
-    const scope = execution?.scope !== undefined ? cloneScope(execution.scope) : buildLazySessionScope({ cwd });
+    const scope = executionScope !== undefined ? executionScope : buildLazySessionScope({ cwd });
+    if (sandboxReadOnly || scope.readOnly === true) enforceReadOnlyScope(scope);
     const ensured = await this.ensureSessionToken({
       sessionId,
       roleLayer: execution?.roleLayer === 'L1' ? 'L1' : 'L2',

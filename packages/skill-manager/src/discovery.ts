@@ -94,6 +94,12 @@ function missing(error: unknown): boolean {
   return object(error) && ['ENOENT', 'ENOTDIR'].includes(String(error.code));
 }
 
+/** 严格包含（不含等于）：用于 project 归属校验，防止符号链接逃出项目根。 */
+function strictlyInside(root: string, target: string): boolean {
+  const relative = path.relative(root, target);
+  return relative !== '' && !relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative);
+}
+
 async function realDirectory(directory: string, unreadable?: () => void): Promise<string | undefined> {
   try {
     const real = await fs.realpath(directory);
@@ -182,6 +188,7 @@ export async function discoverSkillDirectories(options: SkillDiscoveryOptions = 
   let linkEntries = 0;
   let linkLimitReported = false;
   let activeSignal = options.signal;
+  const escapedProjects = new Set<string>();
   const unreadableOrigins = new Set<string>();
   const unreadable = (origin: DiscoveredSkillDirectory['origin']) => {
     const source = origin === 'session-reader' ? 'session-reader' : 'shared';
@@ -195,6 +202,21 @@ export async function discoverSkillDirectories(options: SkillDiscoveryOptions = 
     checkAbort(activeSignal);
     const real = await realDirectory(candidate.dir, () => unreadable(candidate.origin));
     if (!real) return undefined;
+    if (candidate.scope === 'project' && candidate.project) {
+      let projectRoot: string | undefined;
+      try { projectRoot = await fs.realpath(candidate.project); } catch { projectRoot = undefined; }
+      // M7：解析后的真实目录必须严格位于 realpath(project) 之内，否则就是跨项目 symlink 归属逃逸。
+      if (!projectRoot || !strictlyInside(projectRoot, real)) {
+        if (!escapedProjects.has(candidate.project)) {
+          escapedProjects.add(candidate.project);
+          result.diagnostics.push({
+            source_id: 'session-reader',
+            error: 'A project skill directory escapes its project root and was skipped',
+          });
+        }
+        return undefined;
+      }
+    }
     if (!seen.has(real)) {
       seen.add(real);
       result.directories.push({ ...candidate, dir: real });

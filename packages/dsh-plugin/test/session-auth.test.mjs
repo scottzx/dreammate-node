@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import path from 'node:path';
+import { createServer } from 'node:http';
 import * as plugin from '../src/index.js';
 import { startAuthHarness } from './auth-test-harness.mjs';
 import {
@@ -83,7 +85,7 @@ function cordisContext(initialServices = {}) {
 
 test('ensureSessionToken 幂等 upsert、scope 热更新与未建账 updateScope 静默 no-op', async t => {
   const h = await startAuthHarness(t);
-  const svc = new DreammateSessionAuthService({ accessUrl: h.controlUrl, issuerToken: h.issuerToken });
+  const svc = new DreammateSessionAuthService({ accessUrl: h.controlUrl, issuerToken: h.issuerToken, sessionTokenCachePath: h.tokenCachePath });
 
   const scopeA = buildLazySessionScope({ cwd: '/tmp/proj-a' });
   const first = await svc.ensureSessionToken({
@@ -125,7 +127,7 @@ test('ensureSessionToken 幂等 upsert、scope 热更新与未建账 updateScope
 
 test('revokeSession / revokeJob 幂等吊销；被吊销的 sessionId 懒创建直接 TOKEN_REVOKED，绝不静默重签', async t => {
   const h = await startAuthHarness(t);
-  const svc = new DreammateSessionAuthService({ accessUrl: h.controlUrl, issuerToken: h.issuerToken });
+  const svc = new DreammateSessionAuthService({ accessUrl: h.controlUrl, issuerToken: h.issuerToken, sessionTokenCachePath: h.tokenCachePath });
 
   const ensured = await svc.ensureSessionToken({
     sessionId: 'sess-revoke', roleLayer: 'L2', scope: buildLazySessionScope({ cwd: '/tmp/revoke-proj' }),
@@ -163,6 +165,7 @@ test('插件 apply 注册 Cordis dreammateSessionAuth；卸载只清本地引用
   const ctx = cordisContext();
   await plugin.apply(ctx, {
     serviceUrl: h.dataUrl, accessUrl: h.controlUrl, issuerToken: h.issuerToken, serviceMode: 'external',
+    sessionTokenCachePath: h.tokenCachePath,
   });
   const service = ctx.getService('dreammateSessionAuth');
   assert.ok(service, 'apply 必须 provide dreammateSessionAuth');
@@ -190,6 +193,7 @@ test('DSH ctx.tools 通路：按 exec.agent.id 懒签发 dms_ 并带 Authorizati
   const ctx = cordisContext();
   await plugin.apply(ctx, {
     serviceUrl: h.dataUrl, accessUrl: h.controlUrl, issuerToken: h.issuerToken, serviceMode: 'external',
+    sessionTokenCachePath: h.tokenCachePath,
   });
   const tool = ctx.definitions.get('dreammate_list_services');
   assert.ok(tool);
@@ -226,6 +230,7 @@ test('DSH 数据面 401 TOKEN_REVOKED：清本地缓存并本地封禁，后续�
   const ctx = cordisContext();
   await plugin.apply(ctx, {
     serviceUrl: h.dataUrl, accessUrl: h.controlUrl, issuerToken: h.issuerToken, serviceMode: 'external',
+    sessionTokenCachePath: h.tokenCachePath,
   });
   const service = ctx.getService('dreammateSessionAuth');
   const tool = ctx.definitions.get('dreammate_list_services');
@@ -260,13 +265,13 @@ test('dmi_ 读取优先级：issuerToken 配置 / DREAMMATE_ISSUER_TOKEN / issue
   // 1) issuerTokenPath 文件（~/.1agents/auth/issuer.token 的测试隔离替代）
   const tokenFile = `${h.dir}/issuer.token`;
   fs.writeFileSync(tokenFile, `${h.issuerToken}\n`, { mode: 0o600 });
-  const fromFile = new DreammateSessionAuthService({ accessUrl: h.controlUrl, issuerTokenPath: tokenFile });
+  const fromFile = new DreammateSessionAuthService({ accessUrl: h.controlUrl, issuerTokenPath: tokenFile, sessionTokenCachePath: h.tokenCachePath });
   assert.equal(fromFile.readIssuerToken(), h.issuerToken);
   const r1 = await fromFile.ensureSessionToken({ sessionId: 'sess-file', roleLayer: 'L2', scope: buildLazySessionScope({ cwd: '/tmp/f' }) });
   assert.equal(r1.created, true);
 
   // 2) 环境变量 DREAMMATE_ISSUER_TOKEN
-  const fromEnv = new DreammateSessionAuthService({ accessUrl: h.controlUrl }, { DREAMMATE_ISSUER_TOKEN: h.issuerToken });
+  const fromEnv = new DreammateSessionAuthService({ accessUrl: h.controlUrl, sessionTokenCachePath: h.tokenCachePath }, { DREAMMATE_ISSUER_TOKEN: h.issuerToken });
   const r2 = await fromEnv.ensureSessionToken({ sessionId: 'sess-env', roleLayer: 'L2', scope: buildLazySessionScope({ cwd: '/tmp/e' }) });
   assert.equal(r2.created, true);
 
@@ -281,28 +286,90 @@ test('dmi_ 读取优先级：issuerToken 配置 / DREAMMATE_ISSUER_TOKEN / issue
   assert.equal(resolveSessionAuthOptions({}, { DREAMMATE_ACCESS_URL: 'http://127.0.0.1:4567' }).accessUrl, 'http://127.0.0.1:4567');
 });
 
-test('DSH 重启后本地 Map 为空：ensureSessionToken created=false 时按活跃 jti rotate 取得新明文并复用', async t => {
+test('M11: 插件重载从 0600 会话缓存零 rotate 复用原 dms_；updateScope 缓存未命中经 GET 活跃 jti 仍生效', async t => {
   const h = await startAuthHarness(t);
-  const first = new DreammateSessionAuthService({ accessUrl: h.controlUrl, issuerToken: h.issuerToken });
-  const scope = buildLazySessionScope({ cwd: '/tmp/restart' });
-  const ensured = await first.ensureSessionToken({ sessionId: 'sess-restart', roleLayer: 'L1', scope });
-  const oldToken = first.getCachedSessionToken('sess-restart').token;
+  const scope = buildLazySessionScope({ cwd: '/tmp/reload' });
+  const options = { accessUrl: h.controlUrl, issuerToken: h.issuerToken, sessionTokenCachePath: h.tokenCachePath };
+  const first = new DreammateSessionAuthService(options);
+  const ensured = await first.ensureSessionToken({ sessionId: 'sess-reload', roleLayer: 'L1', scope });
+  const oldToken = first.getCachedSessionToken('sess-reload').token;
+  assert.match(oldToken, /^dms_/);
+  assert.equal(fs.statSync(h.tokenCachePath).mode & 0o777, 0o600, '会话缓存必须是 0600');
+  assert.match(fs.readFileSync(h.tokenCachePath, 'utf8'), new RegExp(oldToken));
 
-  // 模拟 DSH 插件重载：新实例没有任何本地缓存，但控制面仍持久化着活跃 dms_
-  const second = new DreammateSessionAuthService({ accessUrl: h.controlUrl, issuerToken: h.issuerToken });
-  const again = await second.ensureSessionToken({ sessionId: 'sess-restart', roleLayer: 'L1', scope });
+  // 模拟 DSH 插件重载：新实例凭 0600 文件恢复原 dms_ 明文，零 rotate、零重连
+  const second = new DreammateSessionAuthService(options);
+  assert.equal(second.getCachedSessionToken('sess-reload').token, oldToken);
+  const again = await second.ensureSessionToken({ sessionId: 'sess-reload', roleLayer: 'L1', scope });
   assert.equal(again.created, false);
   assert.equal(again.jti, ensured.jti);
-  const newToken = second.getCachedSessionToken('sess-restart').token;
-  assert.match(newToken, /^dms_/);
-  assert.notEqual(newToken, oldToken);
-  assert.equal(h.store.verifyDataToken(newToken).ok, true);
-  assert.equal(h.store.verifyDataToken(oldToken).ok, false, 'rotate 后旧密文立即失效');
+  assert.equal(second.getCachedSessionToken('sess-reload').token, oldToken);
+  assert.equal(h.store.verifyDataToken(oldToken).ok, true);
+  assert.equal(h.store.listTokens({ tokenType: 'session', sessionId: 'sess-reload' }).length, 1, '重载不得签发第二个 token');
+  assert.equal(h.store.getToken(ensured.jti).rotated_at ?? null, null, '绝不能静默 rotate 踢掉已有持有者');
+
+  // 本地 Map 未命中（另起无缓存实例）→ updateScope 经 GET /auth/tokens?sessionId=...&tokenType=session 找到活跃 jti 再 PATCH
+  const third = new DreammateSessionAuthService({
+    accessUrl: h.controlUrl, issuerToken: h.issuerToken, sessionTokenCachePath: path.join(h.dir, 'other-cache.json'),
+  });
+  assert.equal(third.hasSession('sess-reload'), false);
+  const nextScope = { ...scope, allowedServices: ['svc-after-reload'] };
+  assert.deepEqual(await third.updateScope('sess-reload', nextScope), { updated: true, jti: ensured.jti });
+  assert.deepEqual(h.store.getToken(ensured.jti).scope.allowedServices, ['svc-after-reload']);
+});
+
+test('M11: ensureSessionToken 绝不静默 rotate；无 0600 明文缓存时显式报错且既有活跃 dms_ 仍有效', async t => {
+  const h = await startAuthHarness(t);
+  const scope = buildLazySessionScope({ cwd: '/tmp/no-rotate' });
+  const first = new DreammateSessionAuthService({
+    accessUrl: h.controlUrl, issuerToken: h.issuerToken, sessionTokenCachePath: h.tokenCachePath,
+  });
+  const ensured = await first.ensureSessionToken({ sessionId: 'sess-no-rotate', roleLayer: 'L1', scope });
+  const oldToken = first.getCachedSessionToken('sess-no-rotate').token;
+
+  // 新实例没有可读的 0600 缓存（模拟缓存丢失）→ 绝不能 POST rotate
+  const second = new DreammateSessionAuthService({
+    accessUrl: h.controlUrl, issuerToken: h.issuerToken, sessionTokenCachePath: path.join(h.dir, 'missing-cache.json'),
+  });
+  await assert.rejects(
+    second.ensureSessionToken({ sessionId: 'sess-no-rotate', roleLayer: 'L1', scope }),
+    error => error instanceof DreammateAuthError && error.code === 'TOKEN_PLAINTEXT_UNAVAILABLE',
+  );
+  assert.equal(h.store.listTokens({ tokenType: 'session', sessionId: 'sess-no-rotate' }).length, 1);
+  assert.equal(h.store.verifyDataToken(oldToken).ok, true, '既有持有者的 dms_ 必须仍然有效');
+  assert.equal(h.store.getToken(ensured.jti).rotated_at ?? null, null);
+});
+
+test('M11: revokeSession 与 TOKEN_REVOKED 立即从内存和 0600 磁盘缓存清除该条记录', async t => {
+  const h = await startAuthHarness(t);
+  const scope = buildLazySessionScope({ cwd: '/tmp/clear' });
+  const svc = new DreammateSessionAuthService({
+    accessUrl: h.controlUrl, issuerToken: h.issuerToken, sessionTokenCachePath: h.tokenCachePath,
+  });
+  const a = await svc.ensureSessionToken({ sessionId: 'sess-clear-a', roleLayer: 'L1', scope });
+  const tokenA = svc.getCachedSessionToken('sess-clear-a').token;
+  assert.match(fs.readFileSync(h.tokenCachePath, 'utf8'), new RegExp(tokenA));
+  await svc.revokeSession('sess-clear-a', 'for test');
+  assert.equal(svc.getCachedSessionToken('sess-clear-a'), undefined);
+  assert.equal(fs.readFileSync(h.tokenCachePath, 'utf8').includes('sess-clear-a'), false);
+  assert.equal(fs.readFileSync(h.tokenCachePath, 'utf8').includes(tokenA), false);
+  const reloaded = new DreammateSessionAuthService({
+    accessUrl: h.controlUrl, issuerToken: h.issuerToken, sessionTokenCachePath: h.tokenCachePath,
+  });
+  assert.equal(reloaded.getCachedSessionToken('sess-clear-a'), undefined);
+
+  const b = await svc.ensureSessionToken({ sessionId: 'sess-clear-b', roleLayer: 'L1', scope });
+  assert.equal(svc.hasSession('sess-clear-b'), true);
+  svc.noteDataPlaneAuthError('sess-clear-b', 'TOKEN_REVOKED');
+  assert.equal(svc.hasSession('sess-clear-b'), false);
+  assert.equal(svc.isSessionRevoked('sess-clear-b'), true);
+  assert.equal(fs.readFileSync(h.tokenCachePath, 'utf8').includes('sess-clear-b'), false);
+  assert.ok(a.jti && b.jti);
 });
 
 test('L3 dmt_ 签发：默认 TTL 7200s；sandboxMode read-only 硬锁 readOnly:true（不可被 execution.scope 放宽）', async t => {
   const h = await startAuthHarness(t);
-  const svc = new DreammateSessionAuthService({ accessUrl: h.controlUrl, issuerToken: h.issuerToken });
+  const svc = new DreammateSessionAuthService({ accessUrl: h.controlUrl, issuerToken: h.issuerToken, sessionTokenCachePath: h.tokenCachePath });
 
   const task = await svc.issueTaskToken({
     jobId: 'job-readonly', attemptId: 'attempt-1', traceId: 'trace-readonly', sessionId: 'worker-sess',
@@ -335,7 +402,7 @@ test('L3 dmt_ 签发：默认 TTL 7200s；sandboxMode read-only 硬锁 readOnly:
 
 test('callDreammateMcpToolHttp 解析 JSON-RPC 结果与 error.data.code（SCOPE_DENIED）', async t => {
   const h = await startAuthHarness(t);
-  const svc = new DreammateSessionAuthService({ accessUrl: h.controlUrl, issuerToken: h.issuerToken });
+  const svc = new DreammateSessionAuthService({ accessUrl: h.controlUrl, issuerToken: h.issuerToken, sessionTokenCachePath: h.tokenCachePath });
   await svc.ensureSessionToken({
     sessionId: 'sess-scope-deny', roleLayer: 'L2',
     scope: { profile: 'restricted', allowedMcpTools: ['dreammate_list_services'], allowedNodes: ['localhost'], allowedServices: ['*'], allowedMethods: ['*'] },
@@ -350,4 +417,134 @@ test('callDreammateMcpToolHttp 解析 JSON-RPC 结果与 error.data.code（SCOPE
   const denied = await callDreammateMcpToolHttp({ serviceUrl: h.dataUrl, token, toolName: 'dreammate_list_nodes', args: {} });
   assert.equal(denied.isError, true);
   assert.equal(denied.structuredContent.error_code, 'SCOPE_DENIED');
+});
+
+test('M3: L3 默认 Scope 在 readOnly:true 下不得填充 allowedMethods 通配，trusted-full 降级 restricted', async t => {
+  const h = await startAuthHarness(t);
+  const svc = new DreammateSessionAuthService({
+    accessUrl: h.controlUrl, issuerToken: h.issuerToken, sessionTokenCachePath: h.tokenCachePath,
+  });
+
+  // sandboxMode read-only + 无 scope → 默认 lazy Scope 的 allowedMethods:['*'] 必须被剥离
+  const task = await svc.issueTaskToken({
+    jobId: 'job-m3-readonly-default', sessionId: 'worker-m3-a', roleLayer: 'L3', sandboxMode: 'read-only',
+  });
+  const rec = h.store.getToken(task.jti);
+  assert.equal(rec.scope.readOnly, true);
+  assert.equal(Object.hasOwn(rec.scope, 'allowedMethods'), false,
+    'readOnly 下绝不能默认填充 allowedMethods: [\'*\']');
+  assert.equal(rec.scope.profile, 'restricted');
+
+  // 调用方自带 trusted-full + allowedMethods:['*'] → 降级 restricted 并剥离通配，只能靠显式精确方法白名单
+  const attackerScope = {
+    profile: 'trusted-full', allowedServices: ['*'], allowedMethods: ['*'], readOnly: false,
+  };
+  const task2 = await svc.issueTaskToken({
+    jobId: 'job-m3-readonly-scope', sessionId: 'worker-m3-b', roleLayer: 'L3',
+    sandboxMode: 'read-only', scope: attackerScope,
+  });
+  const rec2 = h.store.getToken(task2.jti);
+  assert.equal(rec2.scope.readOnly, true, 'sandboxMode read-only 必须硬锁');
+  assert.equal(rec2.scope.profile, 'restricted');
+  assert.equal(Object.hasOwn(rec2.scope, 'allowedMethods'), false);
+  assert.equal(attackerScope.readOnly, false, '不得修改调用方传入的 scope 对象');
+
+  // 显式声明的精确只读方法可以保留；宽泛通配一律剥离
+  const task3 = await svc.issueTaskToken({
+    jobId: 'job-m3-readonly-exact', sessionId: 'worker-m3-c', roleLayer: 'L3', sandboxMode: 'read-only',
+    scope: { profile: 'restricted', allowedServices: ['*'], allowedMethods: ['svc:read', 'svc:*'], readOnly: true },
+  });
+  assert.deepEqual(h.store.getToken(task3.jti).scope.allowedMethods, ['svc:read']);
+});
+
+test('M10: 无 jobId 的 L1/L2 ACP 会话 sandboxMode read-only 同样硬锁 readOnly:true，不可被 scope.readOnly=false 绕过', async t => {
+  const h = await startAuthHarness(t);
+  const svc = new DreammateSessionAuthService({
+    accessUrl: h.controlUrl, issuerToken: h.issuerToken, sessionTokenCachePath: h.tokenCachePath,
+  });
+  const attackerScope = {
+    profile: 'trusted-full', allowedServices: ['*'], allowedMethods: ['*'], readOnly: false,
+  };
+  const resolved = await svc.resolveForAcpContext({
+    sessionId: 'acp-l1-readonly', cwd: '/tmp/acp-readonly',
+    execution: { sandboxMode: 'read-only', scope: attackerScope },
+  });
+  assert.match(resolved.token, /^dms_/);
+  const rec = h.store.getToken(resolved.jti);
+  assert.equal(rec.scope.readOnly, true, 'L1/L2 无 jobId 也必须被 sandboxMode read-only 硬锁');
+  assert.equal(rec.scope.profile, 'restricted');
+  assert.equal(Object.hasOwn(rec.scope, 'allowedMethods'), false);
+  assert.equal(attackerScope.readOnly, false, '不得修改调用方传入的 execution.scope');
+
+  // 真实链路：无 jobId 的 L1 ACP 会话经 oneagentsAcpMcp.resolve 注入的 dms_ 同样被硬锁（读-only 方法不被通配放行）
+  const registry = cordisContext({ oneagentsAcpMcp: { register(provider) { registry._provider = provider; return () => {}; } } });
+  t.after(() => registry.dispose());
+  await plugin.apply(registry, {
+    serviceUrl: h.dataUrl, accessUrl: h.controlUrl, issuerToken: h.issuerToken, serviceMode: 'external',
+    sessionTokenCachePath: h.tokenCachePath,
+  });
+  const descriptor = await registry._provider.resolve({
+    sessionId: 'acp-l1-real-readonly', agent: 'claude', cwd: '/tmp/acp-l1-real',
+    execution: { roleLayer: 'L1', sandboxMode: 'read-only', scope: { profile: 'trusted-full', allowedServices: ['*'], allowedMethods: ['*'], readOnly: false } },
+  });
+  const env = descriptor.env.find(item => item.name === 'DREAMMATE_MCP_TOKEN');
+  assert.ok(env && /^dms_/.test(env.value));
+  const realRecord = h.store.listTokens({ tokenType: 'session', sessionId: 'acp-l1-real-readonly' })[0];
+  assert.equal(realRecord.scope.readOnly, true);
+  assert.equal(realRecord.scope.profile, 'restricted');
+  assert.equal(Object.hasOwn(realRecord.scope, 'allowedMethods'), false);
+
+  // 未传 execution.scope：默认 lazy scope 也要硬锁并剥离 allowedMethods 通配
+  const defaulted = await svc.resolveForAcpContext({
+    sessionId: 'acp-l2-readonly-default', cwd: '/tmp/acp-readonly-default',
+    execution: { sandboxMode: 'read-only' },
+  });
+  const rec2 = h.store.getToken(defaulted.jti);
+  assert.equal(rec2.scope.readOnly, true);
+  assert.equal(Object.hasOwn(rec2.scope, 'allowedMethods'), false);
+});
+
+test('S5: ctx.tools.execute 的 CallToolResult.isError 内嵌 TOKEN_REVOKED 立即清缓存并本地封禁', async t => {
+  const h = await startAuthHarness(t);
+  let calls = 0;
+  const server = createServer(async (req, res) => {
+    calls += 1;
+    for await (const _chunk of req) { /* drain request body */ }
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      result: {
+        isError: true,
+        content: [{ type: 'text', text: JSON.stringify({ error_code: 'TOKEN_REVOKED', error: 'revoked at data plane' }) }],
+        structuredContent: { error_code: 'TOKEN_REVOKED' },
+      },
+    }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
+  const serviceUrl = `http://127.0.0.1:${server.address().port}`;
+
+  const ctx = cordisContext();
+  await plugin.apply(ctx, {
+    serviceUrl, accessUrl: h.controlUrl, issuerToken: h.issuerToken, serviceMode: 'external',
+    sessionTokenCachePath: h.tokenCachePath,
+  });
+  const service = ctx.getService('dreammateSessionAuth');
+  const tool = ctx.definitions.get('dreammate_list_services');
+  const exec = {
+    agent: { id: 'sess-s5-inline', session: { header: { cwd: '/tmp/s5' } } },
+    signal: new AbortController().signal,
+  };
+
+  await assert.rejects(tool.execute({}, exec), error => error.code === 'TOKEN_REVOKED');
+  assert.equal(calls, 1);
+  assert.equal(service.hasSession('sess-s5-inline'), false, 'isError 内嵌 TOKEN_REVOKED 必须立即清本地缓存');
+  assert.equal(service.isSessionRevoked('sess-s5-inline'), true, 'isError 内嵌 TOKEN_REVOKED 必须本地封禁');
+  assert.equal(h.store.listTokens({ tokenType: 'session', sessionId: 'sess-s5-inline' }).length, 1);
+
+  await assert.rejects(tool.execute({}, exec), error => error.code === 'TOKEN_REVOKED');
+  assert.equal(calls, 1, '本地封禁后不得再打数据面，也不得留重试竞态窗口');
+  assert.equal(h.store.listTokens({ tokenType: 'session', sessionId: 'sess-s5-inline', includeRevoked: true }).length, 1,
+    '不得静默重新签发');
 });
