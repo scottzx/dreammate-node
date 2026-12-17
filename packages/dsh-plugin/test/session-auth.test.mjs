@@ -11,6 +11,7 @@ import {
   buildLazySessionScope,
   callDreammateMcpToolHttp,
   resolveSessionAuthOptions,
+  taskTokenCacheKey,
 } from '../src/session-auth.js';
 
 function cordisContext(initialServices = {}) {
@@ -646,4 +647,308 @@ test('S1 损坏缓存：读取、解析、写入失败均有脱敏诊断，绝�
   assert.ok(failed.some(message => /持久化失败/.test(message)));
   assert.ok(failed.every(message => !message.includes('dmi_warn_secret') && !message.includes('dmi_') && !message.includes(service2.getCachedSessionToken('sess-unreachable').token)));
   assert.equal(typeof service.onDiagnostic, 'function');
+});
+
+test('L3 DSH 工具：按 (sessionId, jobId, attemptId) 签发并缓存 dmt_，同一 attempt 复用、不同 attempt / 过期受控重签', async t => {
+  const h = await startAuthHarness(t);
+  const svc = new DreammateSessionAuthService({
+    accessUrl: h.controlUrl, issuerToken: h.issuerToken, sessionTokenCachePath: h.tokenCachePath,
+  });
+  const exec = {
+    agent: { id: 'dsh-l3-session', session: { header: { cwd: '/tmp/dsh-l3-cwd', parentSession: 'dsh-l3-parent' } } },
+    traceId: 'trace-from-exec',
+    signal: new AbortController().signal,
+  };
+  const execution = {
+    originSessionId: 'dsh-l3-origin', jobId: 'job-dsh-l3-1', attemptId: 'attempt-dsh-l3-1',
+    traceId: 'trace-dsh-l3-locked', roleId: 'worker-l3', sandboxMode: 'read-only',
+    projectRoot: '/tmp/dsh-l3-project',
+    // execution.scope 试图放宽 readOnly —— 必须被 sandboxMode read-only 硬锁覆盖
+    scope: { profile: 'trusted-full', allowedServices: ['*'], allowedMethods: ['*'], readOnly: false },
+  };
+
+  const grant = await svc.resolveTokenForDshTool(exec, execution);
+  assert.match(grant.token, /^dmt_/);
+  assert.equal(grant.tokenType, 'task');
+  assert.equal(grant.sessionId, 'dsh-l3-session');
+  assert.equal(grant.jobId, 'job-dsh-l3-1');
+  assert.equal(grant.attemptId, 'attempt-dsh-l3-1');
+  assert.equal(grant.traceId, 'trace-dsh-l3-locked');
+  assert.ok(Number.isFinite(grant.expiresAtMs) && grant.expiresAtMs > Date.now());
+
+  const rec = h.store.getToken(grant.jti);
+  assert.equal(rec.tokenType, 'task');
+  assert.equal(rec.claims.sessionId, 'dsh-l3-session');
+  assert.equal(rec.claims.jobId, 'job-dsh-l3-1');
+  assert.equal(rec.claims.attemptId, 'attempt-dsh-l3-1');
+  assert.equal(rec.claims.lockedTraceId, 'trace-dsh-l3-locked');
+  assert.equal(rec.claims.roleLayer, 'L3', '未显式 roleLayer 时默认 L3');
+  assert.equal(rec.claims.roleId, 'worker-l3');
+  assert.equal(rec.claims.originSessionId, 'dsh-l3-origin');
+  assert.equal(rec.claims.projectRoot, '/tmp/dsh-l3-project');
+  assert.equal(rec.scope.readOnly, true);
+  assert.equal(rec.scope.profile, 'restricted');
+  assert.equal(Object.hasOwn(rec.scope, 'allowedMethods'), false, 'readOnly 必须剥离通配 allowedMethods');
+  assert.equal(execution.scope.readOnly, false, '不得修改调用方传入的 execution.scope');
+
+  const key = taskTokenCacheKey('dsh-l3-session', 'job-dsh-l3-1', 'attempt-dsh-l3-1');
+  assert.equal(key, 'dsh-l3-session\0job-dsh-l3-1\0attempt-dsh-l3-1');
+  const cached = svc.taskTokenCache.get(key);
+  assert.ok(cached, '首次签发必须写入 attempt 级 dmt_ 缓存');
+  assert.equal(cached.jti, grant.jti);
+  assert.equal(cached.token, grant.token);
+  assert.equal(cached.traceId, 'trace-dsh-l3-locked');
+  assert.equal(cached.expiresAtMs, grant.expiresAtMs);
+  assert.equal(svc.getCachedSessionToken('dsh-l3-session'), undefined, 'L3 不得签发/缓存 L2 dms_');
+  assert.equal(h.store.listTokens({ tokenType: 'session', sessionId: 'dsh-l3-session' }).length, 0);
+
+  // 同一 attempt 内多次工具调用复用同一枚 dmt_（不重新签发）
+  const again = await svc.resolveTokenForDshTool(exec, execution);
+  assert.equal(again.token, grant.token);
+  assert.equal(again.jti, grant.jti);
+  assert.equal(again.traceId, 'trace-dsh-l3-locked');
+  assert.equal(h.store.listTokens({ tokenType: 'task', jobId: 'job-dsh-l3-1' }).length, 1);
+
+  // 不同 attempt 单独签发
+  const attempt2 = await svc.resolveTokenForDshTool(exec, { ...execution, attemptId: 'attempt-dsh-l3-2' });
+  assert.notEqual(attempt2.jti, grant.jti);
+  assert.notEqual(attempt2.token, grant.token);
+  assert.equal(h.store.listTokens({ tokenType: 'task', jobId: 'job-dsh-l3-1' }).length, 2);
+  assert.equal(svc.taskTokenCache.size, 2);
+
+  // 过期缓存受控重签（同一个 attempt key，原 token 已过期不再复用）
+  svc.taskTokenCache.get(key).expiresAtMs = Date.now() - 1;
+  const reissued = await svc.resolveTokenForDshTool(exec, execution);
+  assert.notEqual(reissued.jti, grant.jti);
+  assert.match(reissued.token, /^dmt_/);
+  assert.equal(reissued.traceId, 'trace-dsh-l3-locked');
+  assert.equal(h.store.listTokens({ tokenType: 'task', jobId: 'job-dsh-l3-1' }).length, 3);
+  assert.equal(svc.taskTokenCache.get(key).jti, reissued.jti);
+
+  // 默认值：无 roleLayer → L3；projectRoot 回退 header.cwd；无 execution.traceId → exec.traceId 锁为 lockedTraceId
+  const defaults = await svc.resolveTokenForDshTool(exec, {
+    jobId: 'job-dsh-l3-defaults', originSessionId: 'dsh-l3-default-origin',
+  });
+  const defaultRec = h.store.getToken(defaults.jti);
+  assert.equal(defaultRec.claims.roleLayer, 'L3');
+  assert.equal(defaultRec.claims.projectRoot, '/tmp/dsh-l3-cwd');
+  assert.equal(defaultRec.claims.lockedTraceId, 'trace-from-exec');
+  assert.equal(defaults.traceId, 'trace-from-exec');
+  assert.ok(svc.taskTokenCache.has('dsh-l3-session\0job-dsh-l3-defaults\0'));
+
+  // 未传 execution.scope + read-only：默认 lazy Scope 带 deniedMethods，同时剥离通配 allowedMethods
+  const readOnlyDefault = await svc.resolveTokenForDshTool(exec, {
+    jobId: 'job-dsh-l3-readonly-default', attemptId: 'attempt-default', sandboxMode: 'read-only',
+  });
+  const readOnlyRec = h.store.getToken(readOnlyDefault.jti);
+  assert.equal(readOnlyRec.scope.readOnly, true);
+  assert.equal(readOnlyRec.scope.profile, 'restricted');
+  assert.equal(Object.hasOwn(readOnlyRec.scope, 'allowedMethods'), false);
+  assert.deepEqual([...readOnlyRec.scope.deniedMethods].sort(),
+    ['a2a-gateway:execution_submit', 'a2a-gateway:remote_agent_spawn']);
+});
+
+test('L3 DSH 工具：并发同一 attempt 的签发 single-flight 只打一次控制面', async t => {
+  const h = await startAuthHarness(t);
+  const svc = new DreammateSessionAuthService({
+    accessUrl: h.controlUrl, issuerToken: h.issuerToken, sessionTokenCachePath: h.tokenCachePath,
+  });
+  const exec = {
+    agent: { id: 'dsh-l3-concurrent', session: { header: { cwd: '/tmp/l3-concurrent' } } },
+    signal: new AbortController().signal,
+  };
+  const execution = {
+    jobId: 'job-l3-concurrent', attemptId: 'attempt-c', traceId: 'trace-c', sandboxMode: 'read-only',
+  };
+  const grants = await Promise.all(Array.from({ length: 6 }, () => svc.resolveTokenForDshTool(exec, execution)));
+  assert.equal(new Set(grants.map(item => item.jti)).size, 1);
+  assert.equal(new Set(grants.map(item => item.token)).size, 1);
+  assert.equal(h.store.listTokens({ tokenType: 'task', jobId: 'job-l3-concurrent' }).length, 1,
+    '并发调用只能签发一枚 dmt_');
+  assert.equal(svc.taskTokenCache.size, 1);
+  assert.equal(svc.taskTokenFlights.size, 0, 'single-flight 完成后必须释放');
+});
+
+test('revokeJob / revokeToken 清 dmt_ 缓存并按 job 本地封禁，之后绝不静默重签', async t => {
+  const h = await startAuthHarness(t);
+  const svc = new DreammateSessionAuthService({
+    accessUrl: h.controlUrl, issuerToken: h.issuerToken, sessionTokenCachePath: h.tokenCachePath,
+  });
+  const exec = {
+    agent: { id: 'dsh-l3-revoke', session: { header: { cwd: '/tmp/l3-revoke' } } },
+    signal: new AbortController().signal,
+  };
+  const execution = {
+    jobId: 'job-l3-revoke', attemptId: 'attempt-r1', traceId: 'trace-r', sandboxMode: 'read-only',
+  };
+  const first = await svc.resolveTokenForDshTool(exec, execution);
+  const secondAttempt = await svc.resolveTokenForDshTool(exec, { ...execution, attemptId: 'attempt-r2' });
+  const otherJob = await svc.resolveTokenForDshTool(exec, { ...execution, jobId: 'job-l3-other', attemptId: 'attempt-o' });
+  const key1 = taskTokenCacheKey('dsh-l3-revoke', 'job-l3-revoke', 'attempt-r1');
+  const key2 = taskTokenCacheKey('dsh-l3-revoke', 'job-l3-revoke', 'attempt-r2');
+  const otherKey = taskTokenCacheKey('dsh-l3-revoke', 'job-l3-other', 'attempt-o');
+  assert.equal(svc.taskTokenCache.size, 3);
+
+  // revokeToken(jti) 只清对应 dmt_ 缓存（不封禁 job，后续允许受控重签）
+  const revoked = await svc.revokeToken(first.jti, 'single token revoke');
+  assert.equal(revoked.revoked, true);
+  assert.equal(svc.taskTokenCache.has(key1), false);
+  assert.equal(svc.taskTokenCache.has(key2), true);
+  assert.equal(svc.taskTokenCache.has(otherKey), true);
+  assert.equal(svc.isJobRevoked('job-l3-revoke'), false);
+  const reissued = await svc.resolveTokenForDshTool(exec, execution);
+  assert.notEqual(reissued.jti, first.jti);
+  assert.equal(h.store.verifyDataToken(reissued.token).ok, true);
+  assert.equal(svc.taskTokenCache.has(key1), true);
+
+  // revokeJob 清掉该 job 的全部 attempt 缓存并本地封禁
+  const result = await svc.revokeJob('job-l3-revoke', 'completed');
+  assert.equal(result.revokedCount, 2, '仍活跃的两次 attempt 都应被控制面吊销');
+  assert.equal(svc.isJobRevoked('job-l3-revoke'), true);
+  assert.equal(svc.taskTokenCache.has(key1), false);
+  assert.equal(svc.taskTokenCache.has(key2), false);
+  assert.equal(svc.taskTokenCache.has(otherKey), true, '其他 job 的 dmt_ 缓存不受影响');
+  assert.equal(h.store.verifyDataToken(reissued.token).ok, false);
+  assert.equal(h.store.verifyDataToken(secondAttempt.token).ok, false);
+  assert.equal(h.store.verifyDataToken(otherJob.token).ok, true);
+
+  const before = h.store.listTokens({ tokenType: 'task', jobId: 'job-l3-revoke', includeRevoked: true }).length;
+  for (const attempt of [execution, { ...execution, attemptId: 'attempt-r2' }, { ...execution, attemptId: 'attempt-r3' }]) {
+    await assert.rejects(
+      svc.resolveTokenForDshTool(exec, attempt),
+      error => error instanceof DreammateAuthError && error.code === 'TOKEN_REVOKED',
+      '终态吊销后本地封禁该 jobId，绝不静默重签（含新 attempt）',
+    );
+  }
+  assert.equal(h.store.listTokens({ tokenType: 'task', jobId: 'job-l3-revoke', includeRevoked: true }).length, before,
+    'revokeJob 之后不得再签发该 job 的 dmt_');
+});
+
+test('noteDataPlaneAuthError(jobId)：dmt_ TOKEN_REVOKED 只封禁该 job，不误伤同 sessionId 的 L2 dms_', async t => {
+  const h = await startAuthHarness(t);
+  const svc = new DreammateSessionAuthService({
+    accessUrl: h.controlUrl, issuerToken: h.issuerToken, sessionTokenCachePath: h.tokenCachePath,
+  });
+  const exec = {
+    agent: { id: 'dsh-l3-mixed', session: { header: { cwd: '/tmp/l3-mixed' } } },
+    signal: new AbortController().signal,
+  };
+  const sessionGrant = await svc.resolveTokenForDshTool(exec);
+  assert.match(sessionGrant.token, /^dms_/);
+
+  const execution = { jobId: 'job-l3-mixed', attemptId: 'attempt-mixed', traceId: 'trace-mixed', sandboxMode: 'read-only' };
+  await svc.resolveTokenForDshTool(exec, execution);
+  const taskKey = taskTokenCacheKey('dsh-l3-mixed', 'job-l3-mixed', 'attempt-mixed');
+  assert.equal(svc.taskTokenCache.has(taskKey), true);
+
+  svc.noteDataPlaneAuthError('dsh-l3-mixed', 'TOKEN_REVOKED', 'job-l3-mixed');
+  assert.equal(svc.isJobRevoked('job-l3-mixed'), true);
+  assert.equal(svc.taskTokenCache.has(taskKey), false, 'TOKEN_REVOKED 必须清该 job 的 dmt_ 缓存');
+  assert.equal(svc.isSessionRevoked('dsh-l3-mixed'), false, 'task 吊销不得误封禁 sessionId');
+  assert.equal(svc.hasSession('dsh-l3-mixed'), true, '同 sessionId 的 L2 dms_ 缓存必须保留');
+  assert.equal(svc.getCachedSessionToken('dsh-l3-mixed').token, sessionGrant.token);
+
+  // L2 映射仍可正常使用；被吊销 job 的 L3 直接 TOKEN_REVOKED
+  const sessionAgain = await svc.resolveTokenForDshTool(exec);
+  assert.equal(sessionAgain.token, sessionGrant.token);
+  await assert.rejects(
+    svc.resolveTokenForDshTool(exec, execution),
+    error => error instanceof DreammateAuthError && error.code === 'TOKEN_REVOKED',
+  );
+
+  // TOKEN_EXPIRED / TOKEN_INVALID 只清对应 dmt_ 缓存，不封禁 job，允许受控重签
+  const expiring = { jobId: 'job-l3-expire', attemptId: 'attempt-expire', traceId: 'trace-expire' };
+  const first = await svc.resolveTokenForDshTool(exec, expiring);
+  svc.noteDataPlaneAuthError('dsh-l3-mixed', 'TOKEN_EXPIRED', 'job-l3-expire');
+  assert.equal(svc.isJobRevoked('job-l3-expire'), false);
+  assert.equal(svc.taskTokenCache.has(taskTokenCacheKey('dsh-l3-mixed', 'job-l3-expire', 'attempt-expire')), false);
+  const second = await svc.resolveTokenForDshTool(exec, expiring);
+  assert.notEqual(second.jti, first.jti);
+  svc.noteDataPlaneAuthError('dsh-l3-mixed', 'TOKEN_INVALID', 'job-l3-expire');
+  assert.equal(svc.taskTokenCache.has(taskTokenCacheKey('dsh-l3-mixed', 'job-l3-expire', 'attempt-expire')), false);
+  const third = await svc.resolveTokenForDshTool(exec, expiring);
+  assert.notEqual(third.jti, second.jti);
+  assert.equal(svc.hasSession('dsh-l3-mixed'), true, 'task 级过期/无效同样不得清掉 L2 dms_');
+});
+
+test('revokeJob 与在途 dmt_ 签发竞态：不写缓存、作废刚签出的 Token 并返回 TOKEN_REVOKED', async t => {
+  const h = await startAuthHarness(t);
+  const svc = new DreammateSessionAuthService({
+    accessUrl: h.controlUrl, issuerToken: h.issuerToken, sessionTokenCachePath: h.tokenCachePath,
+  });
+  const originalRequest = svc.requestControl.bind(svc);
+  let releaseIssue;
+  let markStarted;
+  const started = new Promise(resolve => { markStarted = resolve; });
+  const gate = new Promise(resolve => { releaseIssue = resolve; });
+  let gateFirstIssue = true;
+  svc.requestControl = async (method, pathname, body) => {
+    if (gateFirstIssue && method === 'POST' && pathname === '/auth/tokens') {
+      gateFirstIssue = false;
+      markStarted();
+      await gate;
+    }
+    return originalRequest(method, pathname, body);
+  };
+
+  const exec = {
+    agent: { id: 'dsh-l3-race', session: { header: { cwd: '/tmp/l3-race' } } },
+    signal: new AbortController().signal,
+  };
+  const execution = { jobId: 'job-l3-race', attemptId: 'attempt-race', traceId: 'trace-race', sandboxMode: 'read-only' };
+  const pending = svc.resolveTokenForDshTool(exec, execution);
+  await started;
+
+  // 签发请求尚未返回时任务进入终态
+  await svc.revokeJob('job-l3-race', 'canceled');
+  releaseIssue();
+  await assert.rejects(pending, error => error instanceof DreammateAuthError && error.code === 'TOKEN_REVOKED');
+  assert.equal(svc.isJobRevoked('job-l3-race'), true);
+  assert.equal(svc.taskTokenCache.size, 0, '在途签发完成时已被吊销，绝不能写入 dmt_ 缓存');
+  assert.equal(svc.taskTokenFlights.size, 0);
+
+  const records = h.store.listTokens({ tokenType: 'task', jobId: 'job-l3-race', includeRevoked: true });
+  assert.equal(records.length, 1);
+  assert.ok(records[0].revoked_at, '竞态中签出的 dmt_ 必须被立即作废');
+  await assert.rejects(svc.resolveTokenForDshTool(exec, execution),
+    error => error instanceof DreammateAuthError && error.code === 'TOKEN_REVOKED');
+  assert.equal(h.store.listTokens({ tokenType: 'task', jobId: 'job-l3-race', includeRevoked: true }).length, 1);
+});
+
+test('无 jobId 的 execution 仍经 resolveForAcpContext 走 readOnly 硬锁（dms_ 可用 grant）', async t => {
+  const h = await startAuthHarness(t);
+  const svc = new DreammateSessionAuthService({
+    accessUrl: h.controlUrl, issuerToken: h.issuerToken, sessionTokenCachePath: h.tokenCachePath,
+  });
+  const exec = {
+    agent: { id: 'dsh-exec-readonly', session: { header: { cwd: '/tmp/exec-ro' } } },
+    signal: new AbortController().signal,
+  };
+  const attackerScope = {
+    profile: 'trusted-full', allowedServices: ['*'], allowedMethods: ['*'], readOnly: false,
+  };
+  const execution = { sandboxMode: 'read-only', scope: attackerScope };
+  const grant = await svc.resolveTokenForDshTool(exec, execution);
+  assert.match(grant.token, /^dms_/, '无 jobId 时仍返回可用的 dms_');
+  assert.equal(grant.tokenType, 'session');
+  assert.equal(grant.sessionId, 'dsh-exec-readonly');
+  const rec = h.store.getToken(grant.jti);
+  assert.equal(rec.scope.readOnly, true, 'sandboxMode read-only 必须硬锁');
+  assert.equal(rec.scope.profile, 'restricted');
+  assert.equal(Object.hasOwn(rec.scope, 'allowedMethods'), false);
+  assert.equal(attackerScope.readOnly, false, '不得修改调用方传入的 execution.scope');
+
+  const again = await svc.resolveTokenForDshTool(exec, execution);
+  assert.equal(again.token, grant.token);
+  assert.equal(h.store.listTokens({ tokenType: 'session', sessionId: 'dsh-exec-readonly' }).length, 1);
+
+  // 未传 execution.scope：默认 lazy scope 也要硬锁并剥离 allowedMethods 通配
+  const defaulted = await svc.resolveTokenForDshTool(
+    { agent: { id: 'dsh-exec-readonly-default', session: { header: { cwd: '/tmp/exec-ro-default' } } } },
+    { sandboxMode: 'read-only' },
+  );
+  const rec2 = h.store.getToken(defaulted.jti);
+  assert.equal(rec2.scope.readOnly, true);
+  assert.equal(rec2.scope.profile, 'restricted');
+  assert.equal(Object.hasOwn(rec2.scope, 'allowedMethods'), false);
 });

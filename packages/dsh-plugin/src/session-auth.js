@@ -78,6 +78,25 @@ function nonEmptyString(value) {
   return typeof value === 'string' && value.trim() ? value.trim() : undefined;
 }
 
+/** L3 `dmt_` 的 attempt 级缓存键（`\0` 分隔，避免拼接碰撞）。 */
+export function taskTokenCacheKey(sessionId, jobId, attemptId) {
+  return `${sessionId}\0${jobId}\0${attemptId ?? ''}`;
+}
+
+function taskGrantFromRecord(record) {
+  return {
+    sessionId: record.sessionId,
+    jobId: record.jobId,
+    ...(record.attemptId !== undefined ? { attemptId: record.attemptId } : {}),
+    jti: record.jti,
+    token: record.token,
+    tokenType: 'task',
+    traceId: record.traceId,
+    lockedTraceId: record.traceId,
+    expiresAtMs: record.expiresAtMs,
+  };
+}
+
 /**
  * 归一化 `dreammateSessionAuth` 的构造选项（只做本地校验，不发请求）。
  * 优先级：显式配置 > 环境变量 > 默认值。
@@ -334,8 +353,18 @@ export class DreammateSessionAuthService {
     this.cache = new Map();
     /** 本地负缓存：已确认吊销的 sessionId；懒创建路径不得绕过。 */
     this.revokedSessions = new Set();
+    /** 本地负缓存：已确认吊销的 L3 jobId；终态吊销后不得静默重签。 */
+    this.revokedJobs = new Set();
     /** jobId -> Set<jti>：仅做本地审计/清理用。 */
     this.taskTokens = new Map();
+    /**
+     * 活跃 L3 dmt_ 缓存：`${sessionId}\0${jobId}\0${attemptId ?? ''}` ->
+     * { sessionId, jobId, attemptId?, jti, token, traceId, expiresAtMs }。
+     * 同一 attempt 内多次 DSH 工具调用复用同一枚 dmt_。
+     */
+    this.taskTokenCache = new Map();
+    /** 并发 single-flight：同一缓存键的签发共享一个 Promise。 */
+    this.taskTokenFlights = new Map();
     this.nextRequestId = 1;
     this.onDiagnostic = typeof options.onDiagnostic === 'function'
       ? options.onDiagnostic
@@ -461,6 +490,30 @@ export class DreammateSessionAuthService {
       this.#recordCacheDelete(sessionId);
       this.#persistTokenCache();
     }
+    return removed;
+  }
+
+  #forgetTaskTokensForJob(jobId) {
+    let removed = 0;
+    for (const [key, cached] of this.taskTokenCache) {
+      if (cached?.jobId === jobId) {
+        this.taskTokenCache.delete(key);
+        removed += 1;
+      }
+    }
+    this.taskTokens.delete(jobId);
+    return removed;
+  }
+
+  #forgetTaskTokensForJti(jti) {
+    let removed = 0;
+    for (const [key, cached] of this.taskTokenCache) {
+      if (cached?.jti === jti) {
+        this.taskTokenCache.delete(key);
+        removed += 1;
+      }
+    }
+    for (const set of this.taskTokens.values()) set.delete(jti);
     return removed;
   }
 
@@ -610,11 +663,13 @@ export class DreammateSessionAuthService {
   /** 幂等按 jobId 吊销 L3 dmt_（供 1ACP 在任务终态调用）。 */
   async revokeJob(jobId, reason) {
     if (typeof jobId !== 'string' || !jobId) throw new Error('jobId 必填');
+    // 本地封禁必须先于控制面请求生效：即使控制面短暂不可用，终态任务也绝不能被静默重签。
+    this.revokedJobs.add(jobId);
+    this.#forgetTaskTokensForJob(jobId);
     const result = await this.requestControl('POST', '/auth/tokens/revoke-by-job', {
       jobId,
       ...(reason !== undefined ? { reason } : {}),
     });
-    this.taskTokens.delete(jobId);
     return { revokedCount: Number(result?.revokedCount) || 0 };
   }
 
@@ -632,6 +687,7 @@ export class DreammateSessionAuthService {
         removed = true;
       }
     }
+    if (this.#forgetTaskTokensForJti(jti) > 0) removed = true;
     if (removed) this.#persistTokenCache();
     return { revoked: result?.revoked === true, revokedAt: result?.revoked_at };
   }
@@ -647,12 +703,24 @@ export class DreammateSessionAuthService {
    * 3. 本地已标记 revoked → 直接抛 TOKEN_REVOKED（绝不重新签发）；
    * 4. 否则按安全最小默认 Scope 懒签发 dms_（roleLayer: 'L2'）。
    *
-   * @returns {Promise<{ sessionId: string, jti: string, token: string, traceId?: string }>}
+   * 可选的第二个参数 `execution`（1ACP `executionForSession(sessionId)` 的返回）：
+   * - 含非空 jobId → L3 dmt_（按 attempt 缓存、并发 single-flight、终态吊销后本地封禁）；
+   * - 存在但无 jobId → 经 resolveForAcpContext 走受限 dms_（readOnly 硬锁不被忽略）。
+   *
+   * @returns {Promise<{ sessionId: string, jti: string, token: string, tokenType?: string,
+   *   traceId?: string, jobId?: string, attemptId?: string, expiresAtMs?: number }>}
    */
-  async resolveTokenForDshTool(exec) {
+  async resolveTokenForDshTool(exec, execution = undefined) {
     const sessionId = exec?.agent?.id;
     if (typeof sessionId !== 'string' || !sessionId) {
       throw new DreammateAuthError('SESSION_ID_MISSING', '无法从 exec.agent.id 取得不可伪造的 SessionId');
+    }
+    if (execution !== null && typeof execution === 'object' && !Array.isArray(execution)) {
+      const jobId = nonEmptyString(execution.jobId);
+      if (jobId) {
+        return this.#resolveTaskTokenForDshTool({ exec, sessionId, execution, jobId });
+      }
+      return this.#resolveScopedSessionTokenForDshTool({ exec, sessionId, execution });
     }
     // 有可信调用层透传就采纳；没有则按调用生成（§6.1：dms_ 可回退默认或按调用生成）。
     const traceId = traceIdFromExec(exec) ?? `dmtr_${randomUUID()}`;
@@ -673,12 +741,118 @@ export class DreammateSessionAuthService {
     return { sessionId, jti: issued.jti ?? jti, token: issued.token, traceId };
   }
 
+  /** execution 存在但无 jobId：走 ACP 的受限签发/复用路径，保证 readOnly 硬锁不被忽略。 */
+  async #resolveScopedSessionTokenForDshTool({ exec, sessionId, execution }) {
+    if (this.revokedSessions.has(sessionId)) {
+      throw new DreammateAuthError('TOKEN_REVOKED', `会话 ${sessionId} 的 dms_ 已被吊销，禁止静默重新签发`);
+    }
+    const header = exec?.agent?.session?.header ?? {};
+    const cwd = nonEmptyString(header?.cwd);
+    const traceId = traceIdFromExec(exec) ?? `dmtr_${randomUUID()}`;
+    const originSessionId = nonEmptyString(execution.originSessionId) ?? nonEmptyString(header?.parentSession);
+    const normalizedExecution = originSessionId !== undefined && execution.originSessionId === undefined
+      ? { ...execution, originSessionId }
+      : execution;
+    const resolved = await this.resolveForAcpContext({
+      sessionId,
+      ...(cwd !== undefined ? { cwd } : {}),
+      traceId,
+      execution: normalizedExecution,
+    });
+    if (!resolved || typeof resolved.token !== 'string' || !resolved.token) {
+      throw new DreammateAuthError('TOKEN_MISSING', `会话 ${sessionId} 的受限执行上下文未返回可用凭据`);
+    }
+    return { ...resolved, sessionId, traceId };
+  }
+
+  /** 含 jobId 的 execution：按 (sessionId, jobId, attemptId) 签发/复用 dmt_。 */
+  async #resolveTaskTokenForDshTool({ exec, sessionId, execution, jobId }) {
+    if (this.revokedJobs.has(jobId)) {
+      throw new DreammateAuthError('TOKEN_REVOKED', `任务 ${jobId} 的 dmt_ 已被吊销，禁止静默重新签发`);
+    }
+    const header = exec?.agent?.session?.header ?? {};
+    const attemptId = nonEmptyString(execution.attemptId);
+    const key = taskTokenCacheKey(sessionId, jobId, attemptId);
+    const cached = this.taskTokenCache.get(key);
+    if (cached) {
+      if (cached.expiresAtMs > Date.now()) return taskGrantFromRecord(cached);
+      this.taskTokenCache.delete(key);
+    }
+
+    let flight = this.taskTokenFlights.get(key);
+    if (!flight) {
+      const cwd = nonEmptyString(header?.cwd);
+      const originSessionId = nonEmptyString(execution.originSessionId) ?? nonEmptyString(header?.parentSession);
+      const normalizedExecution = originSessionId !== undefined && execution.originSessionId === undefined
+        ? { ...execution, originSessionId }
+        : execution;
+      const execTraceId = traceIdFromExec(exec);
+      flight = (async () => {
+        const resolved = await this.resolveForAcpContext({
+          sessionId,
+          ...(cwd !== undefined ? { cwd } : {}),
+          ...(execTraceId !== undefined ? { traceId: execTraceId } : {}),
+          execution: normalizedExecution,
+        });
+        if (!resolved || typeof resolved.token !== 'string' || !resolved.token) {
+          throw new DreammateAuthError('TOKEN_MISSING', `任务 ${jobId} 的 dmt_ 签发后缺少明文`);
+        }
+        if (this.revokedJobs.has(jobId)) {
+          // 签发在途时收到终态吊销：立即作废刚签出的 Token，绝不写入缓存。
+          try { await this.revokeToken(resolved.jti, 'revoked during dmt_ issuance'); } catch { /* best effort */ }
+          throw new DreammateAuthError('TOKEN_REVOKED', `任务 ${jobId} 的 dmt_ 已被吊销，禁止静默重新签发`);
+        }
+        const lockedTraceId = isTraceIdUsable(resolved.traceId)
+          ? resolved.traceId
+          : isTraceIdUsable(resolved.lockedTraceId)
+            ? resolved.lockedTraceId
+            : isTraceIdUsable(execution.traceId)
+              ? execution.traceId
+              : (execTraceId ?? `dmtr_${randomUUID()}`);
+        const parsedExpiry = typeof resolved.expires_at === 'string' ? Date.parse(resolved.expires_at) : NaN;
+        const expiresAtMs = Number.isFinite(resolved.expiresAtMs)
+          ? resolved.expiresAtMs
+          : (Number.isFinite(parsedExpiry) ? parsedExpiry : Date.now() + 7200 * 1000);
+        const record = {
+          sessionId,
+          jobId,
+          ...(attemptId !== undefined ? { attemptId } : {}),
+          jti: resolved.jti,
+          token: resolved.token,
+          traceId: lockedTraceId,
+          expiresAtMs,
+        };
+        this.taskTokenCache.set(key, record);
+        return taskGrantFromRecord(record);
+      })();
+      this.taskTokenFlights.set(key, flight);
+    }
+    try {
+      return await flight;
+    } finally {
+      if (this.taskTokenFlights.get(key) === flight) this.taskTokenFlights.delete(key);
+    }
+  }
+
   /**
    * 数据面鉴权失败后的本地状态维护（由 DSH 工具通路 / ACP 调用方在拿到 401 后调用）：
    * - TOKEN_REVOKED → 清缓存 + 本地封禁（不回退、不重签）；
    * - TOKEN_INVALID / TOKEN_EXPIRED → 只清缓存（TOKEN_EXPIRED 的合法长会话可由 ensure 受控续签）。
+   * - 传入 jobId 时只作用于该 L3 job（dmt_ 缓存），不误封禁 sessionId 的 L2 dms_ 映射。
    */
-  noteDataPlaneAuthError(sessionId, code) {
+  noteDataPlaneAuthError(sessionId, code, jobId = undefined) {
+    const taskJobId = nonEmptyString(jobId);
+    if (taskJobId) {
+      if (code === 'TOKEN_REVOKED') {
+        this.revokedJobs.add(taskJobId);
+        this.#forgetTaskTokensForJob(taskJobId);
+        return;
+      }
+      if (code === 'TOKEN_INVALID' || code === 'TOKEN_EXPIRED') {
+        this.#forgetTaskTokensForJob(taskJobId);
+      }
+      return;
+    }
     if (typeof sessionId !== 'string' || !sessionId) return;
     if (code === 'TOKEN_REVOKED') {
       this.cache.delete(sessionId);
@@ -709,6 +883,10 @@ export class DreammateSessionAuthService {
     return this.revokedSessions.has(sessionId);
   }
 
+  isJobRevoked(jobId) {
+    return this.revokedJobs.has(jobId);
+  }
+
   // ---------------------------------------------------------------------
   // §5.3 外部 ACP / L3 Worker 注入
   // ---------------------------------------------------------------------
@@ -723,6 +901,9 @@ export class DreammateSessionAuthService {
     if (!input || typeof input !== 'object') throw new TypeError('issueTaskToken input must be an object');
     const jobId = input.jobId;
     if (typeof jobId !== 'string' || !jobId) throw new Error('jobId 必填');
+    if (this.revokedJobs.has(jobId)) {
+      throw new DreammateAuthError('TOKEN_REVOKED', `任务 ${jobId} 的 dmt_ 已被吊销，禁止静默重新签发`);
+    }
     const sessionId = nonEmptyString(input.sessionId) ?? nonEmptyString(input.originSessionId);
     if (!sessionId) throw new Error('dmt_ 需要 sessionId（context.sessionId 或 execution.originSessionId）');
     const lockedTraceId = isTraceIdUsable(input.traceId)
@@ -755,7 +936,20 @@ export class DreammateSessionAuthService {
     if (typeof result?.token !== 'string' || !result.token) throw new DreammateAuthError('TOKEN_MISSING', '控制面未返回 dmt_ 明文');
     if (!this.taskTokens.has(jobId)) this.taskTokens.set(jobId, new Set());
     this.taskTokens.get(jobId).add(result.jti);
-    return { token: result.token, jti: result.jti, expires_at: result.expires_at ?? null, claims: result.claims, scope: result.scope };
+    const issuedClaims = result.claims && typeof result.claims === 'object' ? result.claims : claims;
+    const parsedExpiry = typeof result.expires_at === 'string' ? Date.parse(result.expires_at) : NaN;
+    const expiresAtMs = Number.isFinite(parsedExpiry)
+      ? parsedExpiry
+      : Date.now() + (input.ttlSec ?? 7200) * 1000;
+    return {
+      token: result.token,
+      jti: result.jti,
+      expires_at: result.expires_at ?? null,
+      claims: result.claims,
+      scope: result.scope,
+      lockedTraceId: isTraceIdUsable(issuedClaims.lockedTraceId) ? issuedClaims.lockedTraceId : lockedTraceId,
+      expiresAtMs,
+    };
   }
 
   /**
@@ -784,7 +978,23 @@ export class DreammateSessionAuthService {
         sandboxMode: execution.sandboxMode,
         scope: executionScope,
       });
-      return { token: issued.token, jti: issued.jti, tokenType: 'task', scope: issued.scope };
+      const lockedTraceId = isTraceIdUsable(issued.claims?.lockedTraceId)
+        ? issued.claims.lockedTraceId
+        : (isTraceIdUsable(execution.traceId)
+          ? execution.traceId
+          : (isTraceIdUsable(context?.traceId) ? context.traceId : `dmtr_${randomUUID()}`));
+      return {
+        token: issued.token,
+        jti: issued.jti,
+        tokenType: 'task',
+        scope: issued.scope,
+        sessionId: context?.sessionId ?? execution.originSessionId,
+        jobId: execution.jobId,
+        ...(execution.attemptId !== undefined ? { attemptId: execution.attemptId } : {}),
+        lockedTraceId,
+        traceId: lockedTraceId,
+        expiresAtMs: issued.expiresAtMs,
+      };
     }
     const sessionId = nonEmptyString(context?.sessionId) ?? nonEmptyString(execution?.originSessionId);
     if (!sessionId) return undefined;
