@@ -12,7 +12,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 
 /** 控制面（:36910）默认地址；可用 input.accessUrl 或 DREAMMATE_ACCESS_URL 覆盖（必须回环）。 */
 export const DEFAULT_ACCESS_URL = 'http://127.0.0.1:36910';
@@ -337,6 +337,12 @@ export class DreammateSessionAuthService {
     /** jobId -> Set<jti>：仅做本地审计/清理用。 */
     this.taskTokens = new Map();
     this.nextRequestId = 1;
+    this.onDiagnostic = typeof options.onDiagnostic === 'function'
+      ? options.onDiagnostic
+      : (msg) => console.warn(msg);
+    /** 仅记录本实例对磁盘缓存做过的变更；删除集合优先于合并读取。 */
+    this.modifiedSessions = new Map();
+    this.deletedSessions = new Set();
     this.#restoreTokenCache();
   }
 
@@ -344,20 +350,53 @@ export class DreammateSessionAuthService {
   // DSH 宿主侧 0600 会话缓存（插件重载后零 rotate 复用同一枚活跃 dms_）
   // ---------------------------------------------------------------------
 
+  #reportCacheDiagnostic(action, error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    const sanitized = detail
+      .replace(/\b(?:dmi|dmc|dms|dmt)_[A-Za-z0-9_-]{8,}\b/g, '[REDACTED]')
+      .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+      .replace(/[A-Za-z0-9._~+/-]{20,}={0,2}/g, (value) => {
+        // 未知前缀也可能被截断在 JSON 错误附近；长不透明串只留长度摘要，不给明文。
+        return value.length >= 20 ? `[REDACTED:${value.length}]` : '[REDACTED]';
+      })
+      .slice(0, 240);
+    try {
+      this.onDiagnostic(`[dreammate-session-auth] 会话 Token 缓存${action}失败: ${sanitized}`);
+    } catch { /* 诊断回调失败不得覆盖缓存操作结果或导致 Token 泄漏 */ }
+  }
+
+  #readCacheFile(file, warnOnBadStructure) {
+    let parsed;
+    try {
+      const stat = fs.lstatSync ? fs.lstatSync(file) : fs.statSync(file);
+      if (!stat.isFile() || (stat.mode & 0o077) !== 0) {
+        const error = new Error('缓存文件权限必须仅限当前用户（0600），已忽略该缓存');
+        if (warnOnBadStructure) this.#reportCacheDiagnostic('校验', error);
+        return undefined;
+      }
+      parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    } catch (error) {
+      if (error && typeof error === 'object' && error.code === 'ENOENT') return undefined;
+      if (warnOnBadStructure) this.#reportCacheDiagnostic('读取或解析', error);
+      return null;
+    }
+    if (!parsed || typeof parsed !== 'object' || parsed.version !== 1 || !parsed.tokens
+      || typeof parsed.tokens !== 'object' || Array.isArray(parsed.tokens)) {
+      if (warnOnBadStructure) this.#reportCacheDiagnostic('解析', new Error('缓存结构不合法'));
+      return null;
+    }
+    if (typeof parsed.accessUrl === 'string' && parsed.accessUrl !== this.accessUrl) {
+      if (warnOnBadStructure) this.#reportCacheDiagnostic('校验', new Error('缓存 accessUrl 与当前控制面不一致'));
+      return undefined;
+    }
+    return { tokens: parsed.tokens };
+  }
+
   #restoreTokenCache() {
     const file = this.options.sessionTokenCachePath;
     if (!file) return;
-    let parsed;
-    try {
-      const stat = fs.statSync(file);
-      if (!stat.isFile() || (stat.mode & 0o077) !== 0) return; // 权限过宽的缓存绝不信任
-      parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
-    } catch {
-      return;
-    }
-    if (!parsed || typeof parsed !== 'object' || parsed.version !== 1 || !parsed.tokens
-      || typeof parsed.tokens !== 'object' || Array.isArray(parsed.tokens)) return;
-    if (typeof parsed.accessUrl === 'string' && parsed.accessUrl !== this.accessUrl) return;
+    const parsed = this.#readCacheFile(file, true);
+    if (!parsed) return;
     for (const [sessionId, record] of Object.entries(parsed.tokens)) {
       if (!sessionId || !record || typeof record !== 'object') continue;
       if (typeof record.jti !== 'string' || !record.jti) continue;
@@ -369,27 +408,87 @@ export class DreammateSessionAuthService {
   #persistTokenCache() {
     const file = this.options.sessionTokenCachePath;
     if (!file) return;
-    const tokens = {};
-    for (const [sessionId, cached] of this.cache) {
-      if (!cached || typeof cached.jti !== 'string' || typeof cached.token !== 'string') continue;
-      tokens[sessionId] = { sessionId, jti: cached.jti, token: cached.token };
-    }
-    const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
+    let temporary;
     try {
       fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-      fs.writeFileSync(temporary, JSON.stringify({ version: 1, accessUrl: this.accessUrl, tokens }),
-        { encoding: 'utf8', mode: 0o600, flag: 'wx' });
-      fs.chmodSync(temporary, 0o600);
+      const onDisk = this.#readCacheFile(file, true);
+      if (onDisk === null) {
+        throw new Error('磁盘缓存损坏，拒绝覆盖；请先备份并修复缓存文件');
+      }
+      const tokens = { ...(onDisk?.tokens ?? {}) };
+      for (const sessionId of this.deletedSessions) delete tokens[sessionId];
+      const applied = new Map();
+      for (const [sessionId, cached] of this.modifiedSessions) {
+        if (!cached || typeof cached.jti !== 'string' || typeof cached.token !== 'string') {
+          delete tokens[sessionId];
+        } else {
+          const copy = { sessionId, jti: cached.jti, token: cached.token };
+          tokens[sessionId] = copy;
+          applied.set(sessionId, copy);
+        }
+      }
+      // 未改动的磁盘条目用原 JSON 文本写入（不改变其它字段的编码或大数精度）。
+      const stale = onDisk ? this.#renderIncrementalCache(onDisk.tokens, tokens) : undefined;
+      // 落盘必须含 accessUrl（即使原缓存文件为坏旧版本）；按最终 tokens 重新序列化，避免 stale 渲染缺字段或错位。
+      const payload = JSON.stringify({ version: 1, accessUrl: this.accessUrl, tokens });
+      temporary = `${file}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
+      fs.writeFileSync(temporary, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      try { fs.chmodSync(temporary, 0o600); } catch { /* 临时文件已仅 owner 可读写 */ }
       fs.renameSync(temporary, file);
       try { fs.chmodSync(file, 0o600); } catch { /* 已有权限由落盘写入保证 */ }
-    } catch {
-      try { fs.unlinkSync(temporary); } catch { /* 清理失败不影响内存缓存 */ }
+      this.deletedSessions.clear();
+      this.modifiedSessions.clear();
+    } catch (error) {
+      if (temporary) {
+        try { fs.unlinkSync(temporary); } catch { /* 清理失败不影响内存缓存 */ }
+      }
+      this.#reportCacheDiagnostic('持久化', error);
     }
+  }
+
+  #recordCacheUpdate(sessionId) {
+    const cached = this.cache.get(sessionId);
+    this.deletedSessions.delete(sessionId);
+    this.modifiedSessions.set(sessionId, cached
+      ? { jti: cached.jti, token: cached.token }
+      : undefined);
+  }
+
+  #recordCacheDelete(sessionId) {
+    this.modifiedSessions.delete(sessionId);
+    this.deletedSessions.add(sessionId);
+  }
+
+  #renderIncrementalCache(original, merged) {
+    const write = (value) => {
+      if (value === undefined) return 'null';
+      if (value === null || typeof value !== 'object') return JSON.stringify(value);
+      if (Array.isArray(value)) return `[${value.map(write).join(',')}]`;
+      return `{${Object.entries(value).map(([key, item]) => `${JSON.stringify(key)}:${write(item)}`).join(',')}}`;
+    };
+    const keys = Object.keys(merged);
+    const oldKeys = Object.keys(original);
+      const rendered = keys.map(key => {
+        const after = merged[key];
+        const before = original[key];
+        if (!oldKeys.includes(key)) return `${JSON.stringify(key)}:${write(after)}`;
+        const matching = after?.sessionId === key && before?.sessionId === key
+        && Object.keys(after).length === Object.keys(before).length
+        && Object.keys(after).every(name => name in before && JSON.stringify(after[name]) === JSON.stringify(before[name]));
+      if (matching) return JSON.stringify(key);
+      return `${JSON.stringify(key)}:${write(after)}`;
+    });
+    // 原始 token 记录以 JSON 字符串作为键；数值键可能被 JS 重排，此情形回退整份序列化。
+    if (oldKeys.some(key => /^\d+$/.test(key))) return undefined;
+    return `{"version":1,"accessUrl":${JSON.stringify(this.accessUrl)},"tokens":{${rendered.join(',')}}}`;
   }
 
   #forgetCachedSession(sessionId) {
     const removed = this.cache.delete(sessionId);
-    if (removed) this.#persistTokenCache();
+    if (removed) {
+      this.#recordCacheDelete(sessionId);
+      this.#persistTokenCache();
+    }
     return removed;
   }
 
@@ -493,6 +592,7 @@ export class DreammateSessionAuthService {
       );
     }
     this.cache.set(sessionId, { jti: result.jti, token, sessionId });
+    this.#recordCacheUpdate(sessionId);
     this.#persistTokenCache();
     this.revokedSessions.delete(sessionId);
     return { jti: result.jti, created: result.created === true };
@@ -529,6 +629,7 @@ export class DreammateSessionAuthService {
       ...(reason !== undefined ? { reason } : {}),
     });
     this.cache.delete(sessionId);
+    this.#recordCacheDelete(sessionId);
     this.#persistTokenCache();
     this.revokedSessions.add(sessionId);
     return { revokedCount: Number(result?.revokedCount) || 0 };
@@ -555,6 +656,7 @@ export class DreammateSessionAuthService {
     for (const [sessionId, cached] of this.cache) {
       if (cached.jti === jti) {
         this.cache.delete(sessionId);
+        this.#recordCacheDelete(sessionId);
         removed = true;
       }
     }
@@ -608,12 +710,14 @@ export class DreammateSessionAuthService {
     if (typeof sessionId !== 'string' || !sessionId) return;
     if (code === 'TOKEN_REVOKED') {
       this.cache.delete(sessionId);
+      this.#recordCacheDelete(sessionId);
       this.revokedSessions.add(sessionId);
       this.#persistTokenCache();
       return;
     }
     if (code === 'TOKEN_INVALID' || code === 'TOKEN_EXPIRED') {
       this.cache.delete(sessionId);
+      this.#recordCacheDelete(sessionId);
       this.#persistTokenCache();
     }
   }

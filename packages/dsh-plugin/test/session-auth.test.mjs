@@ -548,3 +548,102 @@ test('S5: ctx.tools.execute 的 CallToolResult.isError 内嵌 TOKEN_REVOKED 立�
   assert.equal(h.store.listTokens({ tokenType: 'session', sessionId: 'sess-s5-inline', includeRevoked: true }).length, 1,
     '不得静默重新签发');
 });
+
+test('S2 并发合并写入：两实例写 sess-A / sess-B 到同一 0600 文件，互不覆盖且各自删除只删本条', async t => {
+  const h = await startAuthHarness(t);
+  const originalRename = fs.renameSync;
+  const options = { accessUrl: h.controlUrl, issuerToken: h.issuerToken, sessionTokenCachePath: h.tokenCachePath };
+  try {
+    const a = new DreammateSessionAuthService(options);
+    const b = new DreammateSessionAuthService(options);
+    const originalEnsure = b.ensureSessionToken.bind(b);
+    // 让 A 请求在 B 写入磁盘之后才恢复：B 完成后，A 才把它从磁盘重新读入并原地合并。
+    let releaseA;
+    const gateA = new Promise(resolve => { releaseA = resolve; });
+    let aStarted;
+    const startedA = new Promise(resolve => { aStarted = resolve; });
+    a.ensureSessionToken = async (input) => {
+      if (input.sessionId === 'sess-A') {
+        aStarted();
+        await gateA;
+      }
+      return DreammateSessionAuthService.prototype.ensureSessionToken.call(a, input);
+    };
+    b.ensureSessionToken = async (input) => {
+      if (input.sessionId === 'sess-B') {
+        await startedA;
+        const result = await originalEnsure(input);
+        releaseA();
+        return result;
+      }
+      return originalEnsure(input);
+    };
+    try {
+      const [ra, rb] = await Promise.all([
+        a.ensureSessionToken({ sessionId: 'sess-A', roleLayer: 'L2', scope: buildLazySessionScope() }),
+        b.ensureSessionToken({ sessionId: 'sess-B', roleLayer: 'L2', scope: buildLazySessionScope() }),
+      ]);
+      assert.equal(ra.created && rb.created, true);
+      const restored = new DreammateSessionAuthService(options);
+      console.error('cache', fs.readFileSync(h.tokenCachePath, 'utf8'));
+      assert.equal(restored.getCachedSessionToken('sess-A')?.token, a.getCachedSessionToken('sess-A').token, 'A token');
+      assert.equal(restored.getCachedSessionToken('sess-B')?.token, b.getCachedSessionToken('sess-B').token, 'B token');
+      assert.equal(fs.statSync(h.tokenCachePath).mode & 0o777, 0o600);
+      assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(h.tokenCachePath, 'utf8')).tokens).sort(), ['sess-A', 'sess-B'], 'merged keys');
+
+      // 旧实例不持有对端会话，但删除自己条目时必须保留其它实例写下的条目。
+      await a.revokeSession('sess-A', 'merged delete');
+      const afterDelete = new DreammateSessionAuthService(options);
+      assert.equal(afterDelete.getCachedSessionToken('sess-A'), undefined);
+      assert.equal(afterDelete.getCachedSessionToken('sess-B')?.token, b.getCachedSessionToken('sess-B').token, 'delete merged B');
+
+      const temps = [];
+      fs.renameSync = (from, to) => {
+        if (String(to) === h.tokenCachePath) temps.push(String(from));
+        return originalRename(from, to);
+      };
+      const oldTokens = Object.keys(JSON.parse(fs.readFileSync(h.tokenCachePath, 'utf8')).tokens).sort();
+      await a.ensureSessionToken({ sessionId: 'sess-C', roleLayer: 'L2', scope: buildLazySessionScope() });
+      assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(h.tokenCachePath, 'utf8')).tokens).sort(), ['sess-B', 'sess-C']);
+      assert.equal(oldTokens.length, 1);
+      assert.match(temps.at(-1), new RegExp(`\\.tmp\\.${process.pid}\\.[a-f0-9]{8}$`), '临时文件名应含 PID 与随机后缀');
+      assert.equal(fs.existsSync(temps.at(-1)), false, 'rename 后不应遗留临时文件');
+    } finally { fs.renameSync = originalRename; }
+  } finally {
+    fs.renameSync = originalRename;
+  }
+});
+
+test('S1 损坏缓存：读取、解析、写入失败均有脱敏诊断，绝不把缓存明文打进日志', async t => {
+  const h = await startAuthHarness(t);
+  const options = (diag) => ({ accessUrl: h.controlUrl, issuerToken: h.issuerToken, sessionTokenCachePath: h.tokenCachePath, onDiagnostic: diag });
+  const notices = [];
+  const broken = '{ "secret": "' + h.issuerToken + '", "raw": ' ;
+  fs.writeFileSync(h.tokenCachePath, broken, { mode: 0o600 });
+  const service = new DreammateSessionAuthService(options(message => notices.push(message)));
+  assert.ok(notices.length >= 1, '损坏缓存必须有诊断');
+  const defaults = [];
+  const previousWarn = console.warn;
+  console.warn = message => defaults.push(message);
+  try {
+    new DreammateSessionAuthService({ ...options(undefined), onDiagnostic: undefined });
+  } finally { console.warn = previousWarn; }
+  assert.ok(defaults.some(message => /缓存/.test(message)));
+  assert.ok(notices.concat(defaults).every(message => /缓存/.test(message) && !message.includes('dmi_') && !message.includes('raw')));
+  const failed = [];
+  const service2 = new DreammateSessionAuthService(options(message => failed.push(message)));
+  fs.writeFileSync(h.tokenCachePath, '{"version":1,"accessUrl":"' + h.controlUrl + '","tokens":{}}', { mode: 0o600 });
+  const originalRename = fs.renameSync;
+  try {
+    fs.renameSync = (from, to) => {
+      if (String(to) === h.tokenCachePath) throw new Error(`无法写入 ${h.dmi_warn_secret}=${h.tokenCachePath}`);
+      return originalRename(from, to);
+    };
+    await service2.ensureSessionToken({ sessionId: 'sess-unreachable', roleLayer: 'L2', scope: buildLazySessionScope() });
+  } finally {
+    fs.renameSync = originalRename;
+  }
+  assert.ok(failed.some(message => /持久化失败/.test(message)));
+  assert.ok(failed.every(message => !message.includes('dmi_warn_secret') && !message.includes('dmi_') && !message.includes(service2.getCachedSessionToken('sess-unreachable').token)));
+  assert.equal(typeof service.onDiagnostic, 'function');
+});

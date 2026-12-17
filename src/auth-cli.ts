@@ -15,7 +15,7 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { cliError } from './cli-process.js';
 import { defaultAuthDir, writeFileAtomic } from './auth-store.js';
-import { isRecord, isValidTokenFormat, sha256Hex, type TokenRecord, type TokenScope } from './auth-types.js';
+import { LONG_LIVED_TOKEN_MAX_TTL_SEC, isRecord, isValidTokenFormat, sha256Hex, type TokenRecord, type TokenScope } from './auth-types.js';
 
 export const AUTH_USAGE = `dreammate-node auth — Phase B-1 鉴权 Token 控制面 CLI（本机 :36910）
 
@@ -306,13 +306,15 @@ interface TomlAssignmentInfo {
 }
 
 interface TomlLineRecord {
-  kind: 'blank' | 'comment' | 'section' | 'assignment' | 'other' | 'continuation';
+  kind: 'blank' | 'comment' | 'section' | 'array-section' | 'assignment' | 'other' | 'continuation';
   path?: string[];
   assignment?: TomlAssignmentInfo;
+  arrayTable?: boolean;
 }
 
 interface TomlSection {
   path: string[];
+  arrayTable: boolean;
   headerIndex: number;
   end: number;
 }
@@ -461,10 +463,10 @@ function findTomlCommentStart(line: string, from: number): number {
 function analyzeToml(text: string): TomlAnalysis {
   const lines = text.split('\n');
   const records: TomlLineRecord[] = [];
-  const sectionHeaders: Array<{ path: string[]; headerIndex: number }> = [];
+  const sectionHeaders: Array<{ path: string[]; headerIndex: number; arrayTable?: boolean }> = [];
   const errors: string[] = [];
   let multi: TomlMultilineDelimiter | undefined;
-  let depth = 0;
+  const brackets: string[] = [];
   let currentLine = 0;
 
   const scanTail = (line: string, start: number): void => {
@@ -496,10 +498,15 @@ function analyzeToml(text: string): TomlAnalysis {
         index = end;
         continue;
       }
-      if (ch === '{' || ch === '[') depth += 1;
-      else if (ch === '}' || ch === ']') {
-        depth -= 1;
-        if (depth < 0) { errors.push(`第 ${currentLine + 1} 行 TOML 括号不配对`); depth = 0; return; }
+      if (ch === '{' || ch === '[') {
+        brackets.push(ch);
+      } else if (ch === '}' || ch === ']') {
+        const expected = ch === '}' ? '{' : '[';
+        const open = brackets.pop();
+        if (open !== expected) {
+          errors.push(`第 ${currentLine + 1} 行 TOML 括号不配对或类型错配`);
+          return;
+        }
       }
       index += 1;
     }
@@ -518,7 +525,7 @@ function analyzeToml(text: string): TomlAnalysis {
       continue;
     }
 
-    if (depth > 0) {
+    if (brackets.length > 0) {
       records.push({ kind: 'continuation' });
       scanTail(line, 0);
       continue;
@@ -532,8 +539,8 @@ function analyzeToml(text: string): TomlAnalysis {
     if (line[start] === '[') {
       const header = parseTomlSectionHeaderAt(line, start);
       if (header) {
-        records.push({ kind: 'section', path: header.path });
-        sectionHeaders.push({ path: header.path, headerIndex: lineIndex });
+        records.push({ kind: header.arrayTable ? 'array-section' : 'section', path: header.path, arrayTable: header.arrayTable });
+        sectionHeaders.push({ path: header.path, headerIndex: lineIndex, arrayTable: header.arrayTable });
         continue;
       }
       errors.push(`第 ${lineIndex + 1} 行 TOML 表头无法解析`);
@@ -575,10 +582,11 @@ function analyzeToml(text: string): TomlAnalysis {
   }
 
   if (multi !== undefined) errors.push('TOML 多行字符串未闭合');
-  if (depth !== 0) errors.push('TOML 括号不配对');
+  if (brackets.length > 0) errors.push('TOML 括号未闭合');
 
   const sections: TomlSection[] = sectionHeaders.map((header, index) => ({
     path: header.path,
+    arrayTable: header.arrayTable === true,
     headerIndex: header.headerIndex,
     end: index + 1 < sectionHeaders.length ? sectionHeaders[index + 1]!.headerIndex : lines.length,
   }));
@@ -639,22 +647,42 @@ function splitTopLevelCommas(text: string): string[] {
   return parts;
 }
 
-/** 重写 inline table 花括号内部：只替换 Authorization，其余键与顺序原样保留。返回不含花括号的内容。 */
-function updateInlineHttpHeaders(inner: string, authorization: string): string {
-  const entries = splitTopLevelCommas(inner).map(part => part.trim()).filter(Boolean);
+/** 校验并重写 inline table 内部；authorization 为 undefined 时仅检查嵌套表的键唯一性。 */
+function updateInlineHttpHeaders(inner: string, authorization: string | undefined): string {
+  const parts = splitTopLevelCommas(inner);
+  if (parts.some(part => !part.trim())) throw new Error('Codex TOML inline table 存在空条目或多余逗号');
+  const entries = parts.map(part => part.trim());
+  if (entries.length === 0) {
+    if (authorization === undefined) return '';
+    return `Authorization = ${tomlString(authorization)}`;
+  }
+  const keys = new Set<string>();
   let found = false;
   const next: string[] = [];
   for (const entry of entries) {
     const equals = findTopLevelEquals(entry);
-    if (equals < 0) { next.push(entry); continue; }
+    if (equals < 0) throw new Error('Codex TOML inline table 条目缺少键和等号');
     const rawKey = entry.slice(0, equals).trim();
-    const key = rawKey.replace(/^["']|["']$/g, '').toLowerCase();
+    const keyParts = parseTomlKeyPath(rawKey);
+    if (!keyParts) throw new Error('Codex TOML inline table 键无法解析');
+    const key = keyParts.join('.').toLowerCase();
+    if (keys.has(key)) throw new Error(`Codex TOML inline table 存在重复键: ${keyParts.join('.')}`);
+    keys.add(key);
     if (key === 'authorization') {
-      next.push(`${rawKey} = ${tomlString(authorization)}`);
+      next.push(`${rawKey} = ${tomlString(authorization ?? '')}`);
       found = true;
-    } else next.push(entry);
+    } else {
+      const value = entry.slice(equals + 1).trim();
+      if (value.startsWith('{')) {
+        if (value[value.length - 1] !== '}' || findTomlInlineTableEnd(value, 0) !== value.length) {
+          throw new Error('Codex TOML 嵌套 inline table 之后存在无法安全解析的内容');
+        }
+        const nested = updateInlineHttpHeaders(value.slice(1, -1), undefined);
+        next.push(`${rawKey} = {${nested ? ` ${nested} ` : ''}}`);
+      } else next.push(entry);
+    }
   }
-  if (!found) next.push(`Authorization = ${tomlString(authorization)}`);
+  if (!found && authorization !== undefined) next.push(`Authorization = ${tomlString(authorization)}`);
   return next.join(', ');
 }
 
@@ -700,20 +728,11 @@ function findTomlInlineTableEnd(text: string, start: number): number {
   throw new Error('Codex TOML http_headers inline table 花括号不配对');
 }
 
-function replaceAssignmentValue(lines: string[], assignment: TomlAssignmentInfo, newValue: string): void {
-  const line = lines[assignment.lineIndex]!;
-  lines[assignment.lineIndex] = line.slice(0, assignment.valueStart) + newValue + line.slice(assignment.valueEnd);
-}
-
-function replaceInlineHttpHeadersTable(text: string, assignment: TomlAssignmentInfo, authorization: string): string {
-  let offset = 0;
-  for (let lineIndex = 0; lineIndex < assignment.lineIndex; lineIndex += 1) {
-    offset = text.indexOf('\n', offset) + 1;
-  }
-  const start = offset + assignment.valueStart;
+function replaceInlineHttpHeadersTable(text: string, assignment: TomlAssignmentInfo, authorization: string, lineEndOffset: number): string {
+  const start = lineEndOffset + assignment.valueStart;
   if (text[start] !== '{') throw new Error('Codex TOML http_headers 不是 inline table，无法安全替换');
   const end = findTomlInlineTableEnd(text, start);
-  const lineEnd = text.indexOf('\n', end);
+  const lineEnd = text.indexOf('\n', lineEndOffset);
   const tail = text.slice(end, lineEnd < 0 ? text.length : lineEnd).trim();
   if (tail !== '' && !tail.startsWith('#')) throw new Error('Codex TOML http_headers inline table 之后存在无法安全解析的内容');
   const inner = text.slice(start + 1, end - 1);
@@ -724,15 +743,52 @@ function replaceInlineHttpHeadersTable(text: string, assignment: TomlAssignmentI
 function assertSafeCodexConfig(nextText: string, authorization: string): void {
   const analysis = analyzeToml(nextText);
   if (analysis.errors.length > 0) throw new Error(`Codex TOML 写入自检失败: ${analysis.errors.join('; ')}`);
+  if (analysis.records.some(record => record.arrayTable === true)) {
+    throw new Error('Codex TOML 写入自检失败: 不允许包含数组表 [[...]]，拒绝破坏数组表语义');
+  }
   const mains = analysis.sections.filter(section => samePath(section.path, ['mcp_servers', 'dreammate-node']));
   if (mains.length !== 1) throw new Error('Codex TOML 写入自检失败: 目标 section 数量异常');
   const main = mains[0]!;
   const assignments = tomlAssignmentsInRange(analysis, main.headerIndex + 1, main.end);
+  if (assignments.filter(item => item.key === 'url').length > 1) {
+    throw new Error('Codex TOML 写入自检失败: 目标 section 存在重复的 url 键');
+  }
   const plain = assignments.filter(item => item.key === 'http_headers');
   const dotted = assignments.filter(item => item.key.startsWith('http_headers.'));
   const subs = analysis.sections.filter(section => samePath(section.path, ['mcp_servers', 'dreammate-node', 'http_headers']));
   if (plain.length + subs.length + (dotted.length > 0 ? 1 : 0) !== 1) {
     throw new Error('Codex TOML 写入自检失败: http_headers 定义缺失或重复');
+  }
+  if (dotted.filter(item => item.key === 'http_headers.authorization').length > 1) {
+    throw new Error('Codex TOML 写入自检失败: 存在重复的 http_headers.Authorization 键');
+  }
+  if (plain.length === 1) {
+    const block = analysis.lines.slice(main.headerIndex + 1, main.end).join('\n');
+    const inline = /(?:^|\n)[ \t]*http_headers[ \t]*=[ \t]*/g;
+    const match = inline.exec(block);
+    if (!match) throw new Error('Codex TOML 写入自检失败: 无法定位 http_headers inline table');
+    const start = match.index + match[0].length;
+    if (block[start] !== '{') throw new Error('Codex TOML 写入自检失败: http_headers 不是 inline table');
+    const end = findTomlInlineTableEnd(block, start);
+    const inner = block.slice(start + 1, end - 1);
+    const parsed = splitTopLevelCommas(inner).map(part => part.trim());
+    const keys = new Set<string>();
+    for (const item of parsed) {
+      if (!item) throw new Error('Codex TOML 写入自检失败: inline table 含空条目');
+      const eq = findTopLevelEquals(item);
+      const path = eq > 0 ? parseTomlKeyPath(item.slice(0, eq).trim()) : undefined;
+      if (!path) throw new Error('Codex TOML 写入自检失败: inline table 键不合法');
+      const key = path.join('.').toLowerCase();
+      if (keys.has(key)) throw new Error(`Codex TOML 写入自检失败: inline table 重复键 ${path.join('.')}`);
+      keys.add(key);
+      const value = item.slice(eq + 1).trim();
+      if (value.startsWith('{')) {
+        if (value[value.length - 1] !== '}' || findTomlInlineTableEnd(value, 0) !== value.length) {
+          throw new Error('Codex TOML 写入自检失败: 嵌套 inline table 结构非法');
+        }
+        updateInlineHttpHeaders(value.slice(1, -1), undefined);
+      }
+    }
   }
   const blockLines = [...analysis.lines.slice(main.headerIndex, main.end)];
   for (const sub of subs) blockLines.push(...analysis.lines.slice(sub.headerIndex, sub.end));
@@ -752,6 +808,9 @@ export function upsertCodexDreammateConfig(text: string, url: string, token: str
   const authorization = `Bearer ${token}`;
   const initial = analyzeToml(normalized);
   if (initial.errors.length > 0) throw new Error(`Codex TOML 解析失败: ${initial.errors.join('; ')}`);
+  if (initial.records.some(record => record.arrayTable === true)) {
+    throw new Error('Codex TOML 含 [[...]] 数组表，无法安全改写，拒绝写入');
+  }
 
   const mainSections = initial.sections.filter(section => samePath(section.path, ['mcp_servers', 'dreammate-node']));
   if (mainSections.length > 1) throw new Error('Codex TOML 存在多个 [mcp_servers.dreammate-node] 节，无法安全定位');
@@ -771,7 +830,10 @@ export function upsertCodexDreammateConfig(text: string, url: string, token: str
   let main = analysis.sections.filter(section => samePath(section.path, ['mcp_servers', 'dreammate-node']))[0]!;
   let assignments = tomlAssignmentsInRange(analysis, main.headerIndex + 1, main.end);
   const urlAssignment = assignments.find(item => item.key === 'url');
-  if (urlAssignment) replaceAssignmentValue(lines, urlAssignment, tomlString(url));
+  if (urlAssignment) {
+    const line = lines[urlAssignment.lineIndex]!;
+    lines[urlAssignment.lineIndex] = line.slice(0, urlAssignment.valueStart) + tomlString(url) + line.slice(urlAssignment.valueEnd);
+  }
   else lines.splice(main.headerIndex + 1, 0, `url = ${tomlString(url)}`);
 
   analysis = analyzeToml(lines.join('\n'));
@@ -781,40 +843,60 @@ export function upsertCodexDreammateConfig(text: string, url: string, token: str
   const inlineAssignments = assignments.filter(item => item.key === 'http_headers');
   const dottedAssignments = assignments.filter(item => item.key.startsWith('http_headers.'));
 
+  if (assignments.filter(item => item.key === 'url').length > 1) {
+    throw new Error('Codex TOML 存在重复的 url 键，拒绝写入');
+  }
   if (inlineAssignments.length > 1) throw new Error('Codex TOML 存在重复的 http_headers 键，拒绝写入');
   if (subs.length > 1) throw new Error('Codex TOML 存在多个 [mcp_servers.dreammate-node.http_headers] 子表，拒绝写入');
   const forms = (inlineAssignments.length > 0 ? 1 : 0) + (subs.length > 0 ? 1 : 0) + (dottedAssignments.length > 0 ? 1 : 0);
   if (forms > 1) throw new Error('Codex TOML 的 http_headers 存在冲突定义（inline/子表/点号键并存），拒绝写入');
+  if (dottedAssignments.filter(item => item.key === 'http_headers.authorization').length > 1) {
+    throw new Error('Codex TOML 存在重复的 http_headers.Authorization 键，拒绝写入');
+  }
 
-  let nextText: string;
+  let nextText: string | undefined;
+  const initialText = lines.join('\n');
+  const offsets = new Map<number, number>();
+  let offset = 0;
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+    offsets.set(lineIndex, offset);
+    offset += lines[lineIndex]!.length + 1;
+  }
   if (subs.length === 1) {
     const sub = subs[0]!;
     const subAssignments = tomlAssignmentsInRange(analysis, sub.headerIndex + 1, sub.end);
     const authAssignments = subAssignments.filter(item => item.key === 'authorization');
     if (authAssignments.length > 1) throw new Error('Codex TOML 子表存在重复的 Authorization 键，拒绝写入');
-    if (authAssignments.length === 1) replaceAssignmentValue(lines, authAssignments[0]!, tomlString(authorization));
-    else lines.splice(sub.headerIndex + 1, 0, `Authorization = ${tomlString(authorization)}`);
-    nextText = lines.join('\n');
+    if (authAssignments.length === 1) {
+      const auth = authAssignments[0]!;
+      const start = offsets.get(auth.lineIndex)!;
+      nextText = `${initialText.slice(0, start + auth.valueStart)}${tomlString(authorization)}${initialText.slice(start + auth.valueEnd)}`;
+    } else {
+      const insertAt = offsets.get(sub.headerIndex + 1) ?? initialText.length;
+      nextText = `${initialText.slice(0, insertAt)}Authorization = ${tomlString(authorization)}\n${initialText.slice(insertAt)}`;
+    }
   } else if (inlineAssignments.length === 1) {
-    nextText = replaceInlineHttpHeadersTable(lines.join('\n'), inlineAssignments[0]!, authorization);
+    const inline = inlineAssignments[0]!;
+    nextText = replaceInlineHttpHeadersTable(initialText, inline, authorization, offsets.get(inline.lineIndex)!);
   } else if (dottedAssignments.length > 0) {
     const authAssignment = dottedAssignments.find(item => item.key === 'http_headers.authorization');
     if (authAssignment) {
-      replaceAssignmentValue(lines, authAssignment, tomlString(authorization));
-      nextText = lines.join('\n');
+      const start = offsets.get(authAssignment.lineIndex)!;
+      nextText = `${initialText.slice(0, start + authAssignment.valueStart)}${tomlString(authorization)}${initialText.slice(start + authAssignment.valueEnd)}`;
     } else {
       const last = dottedAssignments.reduce((left, right) => right.lineIndex > left.lineIndex ? right : left);
-      lines.splice(last.lineIndex + 1, 0, `${last.indent}http_headers.Authorization = ${tomlString(authorization)}`);
-      nextText = lines.join('\n');
+      const insertAt = offsets.get(last.lineIndex + 1) ?? initialText.length;
+      nextText = `${initialText.slice(0, insertAt)}${last.indent}http_headers.Authorization = ${tomlString(authorization)}\n${initialText.slice(insertAt)}`;
     }
   } else {
     // 没有 http_headers：插入到本节最后一行有效内容之后。
     let insertAt = main.end;
     while (insertAt - 1 > main.headerIndex && lines[insertAt - 1]!.trim() === '') insertAt -= 1;
-    lines.splice(insertAt, 0, `http_headers = { Authorization = ${tomlString(authorization)} }`);
-    nextText = lines.join('\n');
+    const pos = offsets.get(insertAt) ?? initialText.length;
+    nextText = `${initialText.slice(0, pos)}http_headers = { Authorization = ${tomlString(authorization)} }\n${initialText.slice(pos)}`;
   }
 
+  if (nextText === undefined) nextText = lines.join('\n');
   assertSafeCodexConfig(nextText, authorization);
   return nextText;
 }
@@ -950,31 +1032,119 @@ export function upsertJsonDreammateNode(
   const rootScan = scanJsonObject(base, rootStart);
   const entryJson = JSON.stringify(entry);
 
-  let nextText: string;
+  // 已有条目同样原地编辑，不能把该条目内的 bigint 等字段经 JSON.parse 舍入后再写回。
+  if (base.slice(skipJsonWhitespace(base, rootScan.closeIndex + 1)).trim() !== '') {
+    throw new Error('客户端配置文件包含多余内容');
+  }
   const serversMember = findJsonMember(rootScan, 'mcpServers');
   if (!serversMember) {
+    if (base.trim() === '{}') return `${JSON.stringify({ mcpServers: { 'dreammate-node': entry } }, null, 2)}\n`;
     const serversText = JSON.stringify({ 'dreammate-node': entry });
-    nextText = insertJsonMember(base, rootStart, rootScan.closeIndex, 'mcpServers', serversText);
-  } else {
-    if (base[serversMember.valueStart] !== '{') throw new Error('mcpServers 必须是 JSON 对象');
-    const serversScan = scanJsonObject(base, serversMember.valueStart);
-    const entryMember = findJsonMember(serversScan, 'dreammate-node');
-    if (!entryMember) {
-      nextText = insertJsonMember(base, serversMember.valueStart, serversScan.closeIndex, 'dreammate-node', entryJson);
-    } else {
-      nextText = `${base.slice(0, entryMember.valueStart)}${entryJson}${base.slice(entryMember.valueEnd)}`;
+    const nextText = insertJsonMember(base, rootStart, rootScan.closeIndex, 'mcpServers', serversText);
+    return finishJsonWrite(nextText, options);
+  }
+  if (base[serversMember.valueStart] !== '{') throw new Error('mcpServers 必须是 JSON 对象');
+  const serversScan = scanJsonObject(base, serversMember.valueStart);
+  const entryMember = findJsonMember(serversScan, 'dreammate-node');
+  if (!entryMember) {
+    // insertJsonMember 插入 valueText 原样；这里 valueText 必须是条目对象本身。
+    const nextText = insertJsonMember(base, serversMember.valueStart, serversScan.closeIndex, 'dreammate-node', entryJson);
+    return finishJsonWrite(nextText, options);
+  }
+  const entryText = base.slice(entryMember.valueStart, entryMember.valueEnd);
+  if (entryText !== 'null' && !isRecord(JSON.parse(entryText))) {
+    throw new Error('dreammate-node 条目必须是 JSON 对象或 null');
+  }
+  if (entryText === 'null') {
+    return finishJsonWrite(`${base.slice(0, entryMember.valueStart)}${entryJson}${base.slice(entryMember.valueEnd)}`, options);
+  }
+  const entryScan = scanJsonObject(base, entryMember.valueStart);
+  const authorization = `Bearer ${options.token}`;
+  type JsonPatch = { key: string; valueStart: number; valueEnd: number; replacement: string };
+  const patches: JsonPatch[] = [];
+  // 精准替换既有成员的值：只动该值所在字节，绝不整体重序列化目标条目（保住其内的大整数字面量）。
+  if (options.type !== undefined) {
+    const typeMember = findJsonMember(entryScan, 'type');
+    if (typeMember) {
+      patches.push({ key: 'type', valueStart: typeMember.valueStart, valueEnd: typeMember.valueEnd, replacement: JSON.stringify(options.type) });
     }
   }
+  const urlMember = findJsonMember(entryScan, 'url');
+  if (urlMember) {
+    patches.push({ key: 'url', valueStart: urlMember.valueStart, valueEnd: urlMember.valueEnd, replacement: JSON.stringify(options.url) });
+  }
+  const headersMember = findJsonMember(entryScan, 'headers');
+  if (headersMember) {
+    if (base[headersMember.valueStart] !== '{') throw new Error('dreammate-node.headers 必须是 JSON 对象');
+    const headersScan = scanJsonObject(base, headersMember.valueStart);
+    const authMember = findJsonMember(headersScan, 'Authorization');
+    if (authMember) {
+      patches.push({ key: 'headers.Authorization', valueStart: authMember.valueStart, valueEnd: authMember.valueEnd, replacement: JSON.stringify(authorization) });
+    } else {
+      const existingHeadersText = base.slice(headersMember.valueStart, headersMember.valueEnd);
+      const existingHeaders = JSON.parse(existingHeadersText) as Record<string, unknown>;
+      const headersText = JSON.stringify({ ...existingHeaders, Authorization: authorization });
+      patches.push({ key: 'headers', valueStart: headersMember.valueStart, valueEnd: headersMember.valueEnd, replacement: headersText });
+    }
+  }
+  // 区间均基于原始文本，倒序应用避免偏移。
+  patches.sort((left, right) => right.valueStart - left.valueStart);
+  let nextText = base;
+  for (const patch of patches) {
+    nextText = `${nextText.slice(0, patch.valueStart)}${patch.replacement}${nextText.slice(patch.valueEnd)}`;
+  }
+  const insertions: string[] = [];
+  if (!headersMember) insertions.push(`${JSON.stringify('headers')}: ${JSON.stringify({ Authorization: authorization })}`);
+  if (!urlMember) insertions.push(`${JSON.stringify('url')}: ${JSON.stringify(options.url)}`);
+  if (options.type !== undefined && !findJsonMember(entryScan, 'type')) insertions.push(`${JSON.stringify('type')}: ${JSON.stringify(options.type)}`);
+  // 补插必须基于最新文本重新扫描条目闭合位置（既有 patches 可能改变长度与位置）。
+  if (insertions.length > 0) {
+    const rootNow = scanJsonObject(nextText, skipJsonWhitespace(nextText, 0));
+    const serversNow = findJsonMember(rootNow, 'mcpServers');
+    const serversObjNow = scanJsonObject(nextText, serversNow!.valueStart);
+    const entryNow = findJsonMember(serversObjNow, 'dreammate-node');
+    const entryObjNow = scanJsonObject(nextText, entryNow!.valueStart);
+    nextText = insertJsonMembers(nextText, entryNow!.valueStart, entryObjNow.closeIndex, insertions);
+  }
+  return finishJsonWrite(nextText, options);
+}
 
-  // 写入前二次验真：必须仍是合法 JSON，且目标条目为预期值。
+/** 在对象闭合 `}` 前追加成员（只改目标对象，不动原对象之外与内部的无关字节）。 */
+function insertJsonMembers(text: string, openIndex: number, closeIndex: number, members: readonly string[]): string {
+  if (members.length === 0) return text;
+  const beforeClose = text.slice(openIndex + 1, closeIndex);
+  if (beforeClose.trim() === '') {
+    const body = members.join(', ');
+    return `${text.slice(0, openIndex + 1)} ${body} ${text.slice(closeIndex)}`;
+  }
+  // 在已有成员后追加：成员前插入逗号，留出原闭合前的空白。绝不能在 `}` 与已有成员之间加逗号。
+  const leading = /^\s*/.exec(beforeClose)![0];
+  const body = beforeClose.trimEnd();
+  return `${text.slice(0, openIndex + 1)}${leading}${body}, ${members.join(', ')}${leading}${text.slice(closeIndex)}`;
+}
+
+function finishJsonWrite(nextText: string, options: { url: string; token: string; type?: string }): string {
+  // 写入前 JSON.parse 二次验真；同时确认目标对象没有扫描器未发现的重复键。
   let reparsed: unknown;
   try { reparsed = JSON.parse(nextText); } catch { throw new Error('JSON 写回自检失败: 结果不是合法 JSON'); }
   if (!isRecord(reparsed) || !isRecord(reparsed.mcpServers) || !isRecord(reparsed.mcpServers['dreammate-node'])) {
     throw new Error('JSON 写回自检失败: mcpServers["dreammate-node"] 缺失');
   }
+  const root = scanJsonObject(nextText, skipJsonWhitespace(nextText, 0));
+  const servers = findJsonMember(root, 'mcpServers');
+  if (!servers || nextText[servers.valueStart] !== '{') throw new Error('JSON 写回自检失败: mcpServers 缺失');
+  const entry = findJsonMember(scanJsonObject(nextText, servers.valueStart), 'dreammate-node');
+  if (!entry || nextText[entry.valueStart] !== '{') throw new Error('JSON 写回自检失败: dreammate-node 缺失');
+  const entryScan = scanJsonObject(nextText, entry.valueStart);
+  const headers = findJsonMember(entryScan, 'headers');
+  if (!headers || nextText[headers.valueStart] !== '{') throw new Error('JSON 写回自检失败: headers 缺失');
+  findJsonMember(scanJsonObject(nextText, headers.valueStart), 'Authorization');
   const check = reparsed.mcpServers['dreammate-node'] as Record<string, unknown>;
   if (check.url !== options.url || !isRecord(check.headers) || check.headers.Authorization !== `Bearer ${options.token}`) {
     throw new Error('JSON 写回自检失败: dreammate-node 条目内容不符');
+  }
+  if (options.type !== undefined && check.type !== options.type) {
+    throw new Error('JSON 写回自检失败: dreammate-node.type 内容不符');
   }
   return nextText;
 }
@@ -1087,7 +1257,7 @@ async function revokeTokenBestEffort(context: AuthControlContext, jti: string, r
 /**
  * `--rotate`（或本地无明文但已有活跃记录）时的安全轮换：
  *   1) 先向 :36910 签发一枚全新 dmc_（复制旧记录的 claims/scope）；
- *   2) 写 .bak + 原子写新配置 + 更新本地 token 文件；
+ *   2) 先原子写本地 0600 token 文件，再写 .bak + 原子写新配置；
  *   3) 只有新配置原子落盘成功后才吊销旧 dmc_；
  * 若写配置失败：吊销刚签的新 Token，旧 Token 完好无损（绝不断供）。
  */
@@ -1096,6 +1266,8 @@ async function replaceActiveClientToken(
   target: SyncClientPreflight,
   mcpUrl: string,
   oldRecord: TokenRecord,
+  requestedRotation: boolean,
+  localToken: string | undefined,
 ): Promise<SyncClientOutcome> {
   const { spec, configPath, detected, original } = target;
 
@@ -1104,29 +1276,63 @@ async function replaceActiveClientToken(
   delete claims.tokenType;
   const body: Record<string, unknown> = { tokenType: 'client', claims, scope: oldRecord.scope };
   if (oldRecord.label !== undefined && oldRecord.label !== null) body.label = oldRecord.label;
-  const issued = await controlFetch(context, 'POST', '/auth/tokens', body) as { token: string; jti: string; token_hint: string };
+  if (oldRecord.expires_at !== null && oldRecord.expires_at !== undefined) {
+    const createdMs = Date.parse(oldRecord.created_at);
+    const expiresMs = Date.parse(oldRecord.expires_at);
+    if (!Number.isFinite(createdMs) || !Number.isFinite(expiresMs) || expiresMs <= createdMs) {
+      throw new Error('旧 Token 的 created_at / expires_at 不合法，拒绝将限时 Token 改签或改为永不过期');
+    }
+    // 限时记录按剩余 TTL 续用，不超过原生命周期和控制面上限；不静默变为永不过期。
+    const nowMs = Date.now();
+    if (expiresMs <= nowMs) throw new Error('旧 Token 已过期，拒绝将限时 Token 改签或改为永不过期');
+    const remainingSec = Math.floor((expiresMs - nowMs) / 1000);
+    const lifetimeSec = Math.round((expiresMs - createdMs) / 1000);
+    // 不足一分钟的限时凭据沿用原生命周期，避免 max(60, remaining) 造成提权。
+    body.ttlSec = Math.min(LONG_LIVED_TOKEN_MAX_TTL_SEC, expiresMs - nowMs < 60_000
+      ? lifetimeSec : Math.max(60, remainingSec));
+  }
+  const issued = await controlFetch(context, 'POST', '/auth/tokens', body) as { token: string; jti: string; token_hint: string; expires_at?: string | null };
   if (!issued || typeof issued.token !== 'string' || !issued.token) throw new Error('控制面未返回 Token');
+  if (oldRecord.expires_at !== null && oldRecord.expires_at !== undefined && issued.expires_at === null) {
+    await revokeTokenBestEffort(context, issued.jti, 'sync-clients: 限时 Token 未保留有效期，回滚新 Token');
+    throw new Error('控制面签发的替换 Token 缺少有效期，已吊销新 Token（旧 Token 保持有效）');
+  }
+
+  const tokenFile = localClientTokenPath(context.authDir, spec.clientId);
+  const restoreLocal = (): void => {
+    if (localToken === undefined) fs.rmSync(tokenFile, { force: true });
+    else writeFileAtomic(tokenFile, `${localToken}\n`, 0o600);
+  };
 
   let nextText: string;
   try {
     nextText = buildClientConfigText(spec, original, mcpUrl, issued.token);
   } catch (error) {
+    if (localToken !== undefined) writeFileAtomic(tokenFile, `${localToken}\n`, 0o600);
     await revokeTokenBestEffort(context, issued.jti, 'sync-clients: 新配置生成失败，回滚新 Token');
     throw error;
   }
 
-  let configWritten = false;
+  try {
+    writeFileAtomic(tokenFile, `${issued.token}\n`, 0o600);
+  } catch (error) {
+    await revokeTokenBestEffort(context, issued.jti, 'sync-clients: 写本地 Token 失败，回滚新 Token');
+    throw new Error(`写本地 Token 失败，已吊销新 Token（旧配置与旧 Token 保持有效）: ${error instanceof Error ? error.message : String(error)}`);
+  }
+
   let backup: { backupPath?: string } = {};
   try {
     backup = writeConfigWithBackup(configPath, nextText);
-    configWritten = true;
-    writeFileAtomic(localClientTokenPath(context.authDir, spec.clientId), `${issued.token}\n`, 0o600);
   } catch (error) {
-    if (!configWritten) {
-      await revokeTokenBestEffort(context, issued.jti, 'sync-clients: 写配置失败，回滚新 Token');
-      throw new Error(`写配置失败，已吊销新 Token（旧 Token 保持有效）: ${error instanceof Error ? error.message : String(error)}`);
+    let restoreError: unknown;
+    try { restoreLocal(); } catch (restoreFailure) { restoreError = restoreFailure; }
+    await revokeTokenBestEffort(context, issued.jti, restoreError === undefined
+      ? 'sync-clients: 写配置失败，回滚新 Token'
+      : 'sync-clients: 写配置失败且旧 Token 未落盘，回收孤立新 Token');
+    if (restoreError !== undefined) {
+      throw new Error(`新配置未写入，本地 Token 未能恢复为旧值，已吊销新 Token（旧 Token 仍有效）: 配置失败=${error instanceof Error ? error.message : String(error)}; 恢复失败=${restoreError instanceof Error ? restoreError.message : String(restoreError)}`);
     }
-    throw new Error(`新配置已落盘但更新本地 Token 文件失败: ${error instanceof Error ? error.message : String(error)}`);
+    throw new Error(`写配置失败，已回滚本地 Token 并吊销新 Token（旧 Token 保持有效）: ${error instanceof Error ? error.message : String(error)}`);
   }
 
   try {
@@ -1136,7 +1342,7 @@ async function replaceActiveClientToken(
   } catch (error) {
     return {
       client: spec.name, clientId: spec.clientId, configPath, detected,
-      action: detected ? 'updated' : 'created', changed: true, tokenAction: 'rotated',
+      action: detected ? 'updated' : 'created', changed: true, tokenAction: requestedRotation ? 'rotated' : 'issued',
       jti: issued.jti, tokenHint: issued.token_hint, ...backup,
       error: `新配置已生效但旧 Token 吊销失败: ${error instanceof Error ? error.message : String(error)}`,
     };
@@ -1144,7 +1350,7 @@ async function replaceActiveClientToken(
 
   return {
     client: spec.name, clientId: spec.clientId, configPath, detected,
-    action: detected ? 'updated' : 'created', changed: true, tokenAction: 'rotated',
+    action: detected ? 'updated' : 'created', changed: true, tokenAction: requestedRotation ? 'rotated' : 'issued',
     jti: issued.jti, tokenHint: issued.token_hint, ...backup,
   };
 }
@@ -1179,7 +1385,7 @@ async function syncOneClient(
   }
 
   if (options.rotate && active.length > 0) {
-    return replaceActiveClientToken(context, target, mcpUrl, matched ?? active[0]!);
+    return replaceActiveClientToken(context, target, mcpUrl, matched ?? active[0]!, true, localToken);
   }
 
   if (!options.rotate && matched) {
@@ -1202,11 +1408,11 @@ async function syncOneClient(
 
   if (active.length > 0) {
     // 有活跃记录但本地没有可用明文副本：走同样的安全轮换（先签新、写配置、后吊销旧）。
-    return replaceActiveClientToken(context, target, mcpUrl, active[0]!);
+    return replaceActiveClientToken(context, target, mcpUrl, matched ?? active[0]!, options.rotate, localToken);
   }
 
-  // 新建客户端：签发新 dmc_ → 写 .bak + 原子写新配置 + 写 0600 本地 token 文件。
-  // 写配置失败 → 立即 DELETE 刚签出的孤儿 Token。
+  // 新建客户端：签发新 dmc_ → 写 0600 本地 Token → 写 .bak + 原子写新配置。
+  // 写配置失败时恢复本地旧值，再 DELETE 刚签出的孤儿 Token（不能留下已落盘但已被吊销的新 Token）。
   const issued = await controlFetch(context, 'POST', '/auth/tokens', {
     tokenType: 'client',
     claims: { clientId: spec.clientId, clientKind: 'local-ide', issuer: 'local-cli' },
@@ -1216,18 +1422,36 @@ async function syncOneClient(
   if (!issued || typeof issued.token !== 'string' || !issued.token) throw new Error('控制面未返回 Token');
 
   const nextText = buildClientConfigText(spec, original, mcpUrl, issued.token);
+  const tokenFile = localClientTokenPath(context.authDir, spec.clientId);
+  const restoreLocal = (): void => {
+    if (localToken === undefined) fs.rmSync(tokenFile, { force: true });
+    else writeFileAtomic(tokenFile, `${localToken}\n`, 0o600);
+  };
   try {
-    const backup = writeConfigWithBackup(configPath, nextText);
-    writeFileAtomic(localClientTokenPath(context.authDir, spec.clientId), `${issued.token}\n`, 0o600);
-    return {
-      client: spec.name, clientId: spec.clientId, configPath, detected,
-      action: detected ? 'updated' : 'created', changed: true, tokenAction: 'issued',
-      jti: issued.jti, tokenHint: issued.token_hint, ...backup,
-    };
+    writeFileAtomic(tokenFile, `${issued.token}\n`, 0o600);
   } catch (error) {
-    await revokeTokenBestEffort(context, issued.jti, 'sync-clients: 写配置失败，自动清理孤儿 Token');
-    throw new Error(`写配置失败，已吊销刚签发的 Token: ${error instanceof Error ? error.message : String(error)}`);
+    await revokeTokenBestEffort(context, issued.jti, 'sync-clients: 写本地 Token 失败，自动清理孤儿 Token');
+    throw new Error(`写本地 Token 失败，客户端配置未修改，已吊销刚签发的 Token: ${error instanceof Error ? error.message : String(error)}`);
   }
+  let backup: { backupPath?: string } = {};
+  try {
+    backup = writeConfigWithBackup(configPath, nextText);
+  } catch (error) {
+    let restoreError: unknown;
+    try { restoreLocal(); } catch (restoreFailure) { restoreError = restoreFailure; }
+    await revokeTokenBestEffort(context, issued.jti, restoreError === undefined
+      ? 'sync-clients: 写配置失败，恢复旧本地 Token 并自动回收孤儿 Token'
+      : 'sync-clients: 写配置失败且旧本地 Token 未恢复成功，回收孤立新 Token');
+    if (restoreError !== undefined) {
+      throw new Error(`写配置失败，本地 Token 未能恢复为旧值，已吊销新 Token: 配置失败=${error instanceof Error ? error.message : String(error)}; 恢复失败=${restoreError instanceof Error ? restoreError.message : String(restoreError)}`);
+    }
+    throw new Error(`写配置失败，已恢复旧本地 Token 并吊销刚签发的 Token: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  return {
+    client: spec.name, clientId: spec.clientId, configPath, detected,
+    action: detected ? 'updated' : 'created', changed: true, tokenAction: 'issued',
+    jti: issued.jti, tokenHint: issued.token_hint, ...backup,
+  };
 }
 
 export async function syncClients(context: AuthControlContext, input: {

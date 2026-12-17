@@ -624,6 +624,61 @@ test('Codex TOML 回归：异常结构 fail-closed（重复 http_headers 不写�
     '',
   ].join('\n');
   assert.throws(() => upsertCodexDreammateConfig(unbalanced, 'http://new/mcp', 'dmc_new'));
+
+  const duplicateUrl = [
+    '[mcp_servers.dreammate-node]',
+    'url = "http://old/mcp"',
+    'url = "http://other/mcp"',
+    'http_headers = { Authorization = "Bearer old" }',
+    '',
+  ].join('\n');
+  assert.throws(() => upsertCodexDreammateConfig(duplicateUrl, 'http://new/mcp', 'dmc_new'), /url/);
+  const duplicateAuthorization = [
+    '[mcp_servers.dreammate-node]',
+    'url = "http://old/mcp"',
+    'http_headers.Authorization = "Bearer a"',
+    'http_headers.authorization = "Bearer b"',
+    '',
+  ].join('\n');
+  assert.throws(() => upsertCodexDreammateConfig(duplicateAuthorization, 'http://new/mcp', 'dmc_new'), /重复/);
+  assert.throws(() => upsertCodexDreammateConfig([
+    '[mcp_servers.dreammate-node]',
+    'url = "http://old/mcp"',
+    'http_headers = { Authorization = "a", Authorization = "b" }',
+    '',
+  ].join('\n'), 'http://new/mcp', 'dmc_new'), /重复键/);
+  assert.throws(() => upsertCodexDreammateConfig([
+    '[mcp_servers.dreammate-node]',
+    'url = "http://old/mcp"',
+    'http_headers = { Authorization = "a"',
+    ']',
+    '',
+  ].join('\n'), 'http://new/mcp', 'dmc_new'), /括号/);
+  assert.throws(() => upsertCodexDreammateConfig([
+    '[mcp_servers.dreammate-node]',
+    'url = "http://old/mcp"',
+    'http_headers = { Authorization = "a", "x ]" = "[ { ]" ]',
+    '',
+  ].join('\n'), 'http://new/mcp', 'dmc_new'), /括号/);
+  for (const suffix of ['', '.\"dreammate-node\"']) {
+    const arrayTable = [
+      '[[mcp_servers.dreammate-node]]',
+      'url = "http://old/mcp"',
+      'http_headers = { Authorization = "Bearer old" }',
+      '',
+    ].join('\n');
+    assert.throws(() => upsertCodexDreammateConfig(arrayTable, 'http://new/mcp', 'dmc_new'), /数组表/);
+    // 防止只检查目标节：另一个位置也存在数组表时不能破坏其语义。
+    assert.throws(() => upsertCodexDreammateConfig([
+      `[[mcp_servers${suffix}]]`,
+      'name = "existing"',
+      '',
+      '[mcp_servers.dreammate-node]',
+      'url = "http://old/mcp"',
+      'http_headers = { Authorization = "Bearer old" }',
+      '',
+    ].join('\n'), 'http://new/mcp', 'dmc_new'), /数组表/);
+  }
 });
 
 test('S4 回归：JSON 配置含无关大整数（9007199254740993）时精准写回不破坏字面量', () => {
@@ -653,6 +708,27 @@ test('S4 回归：JSON 配置含无关大整数（9007199254740993）时精准�
   const inserted = upsertJsonDreammateNode('{\n  "bigId": 9007199254740993\n}\n', { url: 'http://new/mcp', token: 'dmc_new' });
   assert.ok(inserted.includes('9007199254740993'));
   assert.equal((JSON.parse(inserted) as any).mcpServers['dreammate-node'].headers.Authorization, 'Bearer dmc_new');
+
+  const inside = '{\n  "mcpServers": {\n    "dreammate-node": {\n      "type": "stdio", "customId": 9007199254740993, "headers": { "X-Keep": "∈", "Authorization": "Bearer old" }, "tail": 9007199254740993\n    }\n  }\n}\n';
+  const updated = upsertJsonDreammateNode(inside, { url: 'http://new/mcp', token: 'dmc_new', type: 'http' });
+  assert.equal(updated.match(/9007199254740993/g)?.length, 2, '大整数位于目标对象内仍须保留原文');
+  assert.equal(updated.includes('9007199254740992'), false);
+  assert.ok(updated.includes('"X-Keep": "∈"'), '请求头中的无关键值不变');
+  assert.ok(!updated.includes('Bearer old'));
+  const reparsed = JSON.parse(updated);
+  assert.equal(reparsed.mcpServers['dreammate-node'].type, 'http');
+  assert.equal(reparsed.mcpServers['dreammate-node'].url, 'http://new/mcp');
+  assert.equal(reparsed.mcpServers['dreammate-node'].headers.Authorization, 'Bearer dmc_new');
+  assert.equal(reparsed.mcpServers['dreammate-node'].customId, 9007199254740992);
+
+  // 缺 headers 时补入，原条目内其他字段、格式、大整数不重序列化。
+  const noHeaders = '{"mcpServers":{"dreammate-node":{"customId":9007199254740993,"headers":null,"enabled":true}}}';
+  assert.throws(() => upsertJsonDreammateNode(noHeaders, { url: 'http://new/mcp', token: 'dmc_new' }), /headers/);
+  const unheaded = '{"mcpServers":{"dreammate-node":{"customId":9007199254740993}}}';
+  const added = upsertJsonDreammateNode(unheaded, { url: 'http://new/mcp', token: 'dmc_new', type: 'http' });
+  assert.ok(added.includes('"customId":9007199254740993'));
+  assert.deepEqual(JSON.parse(added).mcpServers['dreammate-node'].headers, { Authorization: 'Bearer dmc_new' });
+  assert.equal(JSON.parse(added).mcpServers['dreammate-node'].type, 'http');
 });
 
 test('auth sync-clients --rotate 预检失败：配置损坏或目录只读时旧 Token 保持有效、无孤儿新 Token', async () => {
@@ -749,6 +825,142 @@ test('auth sync-clients --rotate 写配置失败：吊销新 Token、旧 Token �
   } finally {
     await env.close();
     fs.rmSync(syncHome.home, { recursive: true, force: true });
+  }
+});
+
+test('auth sync-clients --rotate 保留限时 dmc_ 的 TTL，不将有效凭据升级为永不过期', async () => {
+  const env = await startControl();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dreammate-auth-cli-ttl-'));
+  try {
+    writeFile(path.join(home, '.codex', 'config.toml'), '[mcp_servers.dreammate-node]\nurl = "http://127.0.0.1:36908/mcp"\n');
+    const oldToken = env.store.issueToken({
+      tokenType: 'client', claims: { clientId: 'codex-cli', clientKind: 'local-ide', issuer: 'test' },
+      scope: { profile: 'restricted', allowedServices: ['svc-a'] }, ttlSec: 3600,
+    }).token;
+    writeFile(path.join(env.authDir, 'clients', 'codex-cli.token'), `${oldToken}\n`);
+    const oldRecord = env.store.listTokens({ tokenType: 'client', clientId: 'codex-cli' })[0]!;
+    assert.ok(oldRecord.expires_at);
+    const rotated = await runAuth(withCommon(env, ['sync-clients', '--home', home, '--rotate', '--clients', 'codex']));
+    assert.equal(rotated.code, 0, rotated.stderr);
+    const newToken = readToken(env.authDir, 'codex-cli');
+    assert.notEqual(newToken, oldToken);
+    const newRecord = env.store.listTokens({ tokenType: 'client', clientId: 'codex-cli' })[0]!;
+    assert.notEqual(newRecord.expires_at, null);
+    assert.equal(newRecord.expires_at === null, false);
+    const ttl = Date.parse(newRecord.expires_at!) - Date.parse(newRecord.created_at);
+    assert.ok(ttl > 0 && ttl <= 3600_000, `新 TTL 必须有效且不得超过老 TTL（实际 ${ttl}ms）`);
+    assert.ok(Date.parse(newRecord.expires_at!) <= Date.parse(oldRecord.expires_at), '不得超出原到期边界');
+    assert.equal(env.store.verifyDataToken(oldToken).ok, false);
+    assert.equal(env.store.verifyDataToken(newToken).ok, true);
+    assert.deepEqual(newRecord.scope, oldRecord.scope);
+    // 原记录为永不过期时，rotate 不凭空设置 TTL。
+    const forever = env.store.issueToken({
+      tokenType: 'client', claims: { clientId: 'pi-standalone', clientKind: 'local-ide', issuer: 'local-cli' },
+      scope: { profile: 'restricted' },
+    });
+    writeFile(path.join(env.authDir, 'clients', 'pi-standalone.token'), `${forever.token}\n`);
+    writeFile(path.join(home, '.pi', 'agent', 'mcp.json'), '{"mcpServers":{"dreammate-node":{"url":"http://old/mcp"}}}');
+    const neverExpires = await runAuth(withCommon(env, ['sync-clients', '--home', home, '--rotate', '--clients', 'pi']));
+    assert.equal(neverExpires.code, 0, neverExpires.stderr);
+    assert.equal(env.store.listTokens({ tokenType: 'client', clientId: 'pi-standalone' })[0]!.expires_at, null);
+  } finally {
+    await env.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('auth sync-clients fresh-issue：本地 Token 先写，配置未落盘时不吊销已写入的新 Token；失败结果明确', async () => {
+  const env = await startControl();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dreammate-auth-cli-commit-'));
+  try {
+    const configPath = path.join(home, '.claude.json');
+    const initial = '{"mcpServers":{}}\n';
+    writeFile(configPath, initial);
+    const originalWrite = fs.writeFileSync;
+    const originalRename = fs.renameSync;
+    const previous = (): void => {
+      (fs as unknown as { writeFileSync: typeof fs.writeFileSync }).writeFileSync = originalWrite;
+      (fs as unknown as { renameSync: typeof fs.renameSync }).renameSync = originalRename;
+    };
+    let failure: CapturedAuth;
+    try {
+      (fs as unknown as { writeFileSync: typeof fs.writeFileSync }).writeFileSync = ((file: fs.PathLike, ...rest: unknown[]) => {
+        if (/[/\\]\.claude\.json\./.test(String(file))) throw new Error('写配置临时文件失败');
+        return (originalWrite as (...args: unknown[]) => unknown)(file, ...rest);
+      }) as typeof fs.writeFileSync;
+      failure = await runAuth(withCommon(env, ['sync-clients', '--home', home, '--clients', 'claude']));
+    } finally { previous(); }
+    assert.equal(failure.code, 1);
+    assert.equal(failure.json.ok, false);
+    assert.equal(fs.readFileSync(configPath, 'utf8'), initial, '配置失败不可修改原配置');
+    const tokenFile = path.join(env.authDir, 'clients', 'claude-code.token');
+    assert.equal(fs.existsSync(tokenFile), false, 'failed config rollback removes freshly issued local token');
+    const records = env.store.listTokens({ tokenType: 'client', includeRevoked: true });
+    assert.equal(records.length, 1, '仅刚签发的一条记录，不应重新签发');
+    assert.ok(records[0]!.revoked_at, '写配置失败后刚签发的孤儿 Token 已吊销回收');
+
+    let noRename: CapturedAuth;
+    try {
+      (fs as unknown as { renameSync: typeof fs.renameSync }).renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
+        if (String(to) === configPath) throw new Error('rename 配置失败');
+        return originalRename(from, to);
+      }) as typeof fs.renameSync;
+      noRename = await runAuth(withCommon(env, ['sync-clients', '--home', home, '--clients', 'claude']));
+    } finally { previous(); }
+    assert.equal(noRename.code, 1);
+    assert.equal(noRename.json.ok, false);
+    assert.equal(fs.readFileSync(configPath, 'utf8'), initial, 'rename 失败保持旧配置');
+    const noRenameRecords = env.store.listTokens({ tokenType: 'client', includeRevoked: true });
+    assert.equal(noRenameRecords.length, 2);
+    assert.equal(noRenameRecords.filter(record => record.revoked_at).length, 2, '新 Token 清理且旧的吊销记录不受影响');
+
+    // 旧本地 Token 在 fresh-issue 配置写失败时必须回滚，而非留下新（已吊销）凭据。
+    const stale = env.store.issueToken({
+      tokenType: 'client', claims: { clientId: 'claude-code', clientKind: 'local-ide', issuer: 'local-cli' },
+      scope: { profile: 'restricted' },
+    });
+    writeFile(tokenFile, `${stale.token}\n`);
+    let oldRestored: CapturedAuth;
+    try {
+      (fs as unknown as { renameSync: typeof fs.renameSync }).renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
+        if (String(to) === configPath) throw new Error('rename 配置失败');
+        return originalRename(from, to);
+      }) as typeof fs.renameSync;
+      oldRestored = await runAuth(withCommon(env, ['sync-clients', '--home', home, '--clients', 'claude']));
+    } finally { previous(); }
+    assert.equal(oldRestored.code, 1);
+    assert.equal(oldRestored.json.ok, false);
+    assert.equal(readToken(env.authDir, 'claude-code'), stale.token);
+    assert.equal(env.store.verifyDataToken(stale.token).ok, true);
+    const finalRecords = env.store.listTokens({ tokenType: 'client', includeRevoked: true });
+    assert.equal(finalRecords.filter(record => record.jti === stale.jti)[0]!.revoked_at, null);
+    assert.equal(finalRecords.filter(record => record.revoked_at).length, 2);
+
+    // 本地 Token 文件失败发生在配置写入前：既不写坏配置，也不留下已写进配置的吊销 Token。
+    fs.rmSync(tokenFile);
+    let tokenWriteFailed: CapturedAuth;
+    try {
+      (fs as unknown as { renameSync: typeof fs.renameSync }).renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
+        if (String(to) === tokenFile) {
+          assert.equal(fs.readFileSync(configPath, 'utf8'), initial, '本地 token 失败前不可更改客户端配置');
+          throw new Error('rename token 文件失败');
+        }
+        return originalRename(from, to);
+      }) as typeof fs.renameSync;
+      tokenWriteFailed = await runAuth(withCommon(env, ['sync-clients', '--home', home, '--clients', 'claude']));
+    } finally { previous(); }
+    assert.equal(tokenWriteFailed.code, 1);
+    assert.equal(tokenWriteFailed.json.ok, false);
+    assert.equal(tokenWriteFailed.json.changed, 0);
+    assert.equal(fs.readFileSync(configPath, 'utf8'), initial);
+    assert.equal(fs.existsSync(tokenFile), false);
+    const issuedOnFailure = env.store.listTokens({ tokenType: 'client', includeRevoked: true });
+    assert.equal(issuedOnFailure.length, 4, '本地 token 写入失败后新签发记录被清理');
+    assert.equal(issuedOnFailure.filter(record => record.revoked_at).length, 3);
+    assert.equal(issuedOnFailure.filter(record => record.revoked_at === null).length, 1, '仅供测试预置的旧记录仍活跃');
+  } finally {
+    await env.close();
+    fs.rmSync(home, { recursive: true, force: true });
   }
 });
 
