@@ -36,6 +36,8 @@ const USAGE = `dreammate-node — DreamMate Network 本机 node agent
   dreammate-node uninstall                                  卸载
   dreammate-node access <status|enable|disable|rotate|show-token|forget-token|zones>
                                                            管理本机公网访问开关（仅本机回环可用）
+  dreammate-node auth <status|mode|create-client|sync-clients|list|scope|rotate|revoke|audit>
+                                                           Phase B-1 Token 控制面（dreammate-node auth --help）
   dreammate-node tunnel [--url http://127.0.0.1:8787]      用可选依赖 cloudflared 临时公开本机回环服务
   dreammate-node embedding install|status|config|uninstall   管理按需本地向量模型（macOS）
   dreammate-node host <list|add|remove|local>               管理 DSH Host 切换器的设备列表（host --help）
@@ -54,7 +56,7 @@ const USAGE = `dreammate-node — DreamMate Network 本机 node agent
 install 在 macOS 上装 launchd LaunchAgent、Linux 上装 systemd user unit，都不需要 sudo。`;
 
 const sourceCommand = command === 'mcp' && ['add', 'list', 'remove', 'refresh', 'share'].includes(argv[1] ?? '');
-if (!['cli', 'skills', 'embedding', 'access', 'tunnel', 'host'].includes(command) && !sourceCommand && (argv.includes('--help') || argv.includes('-h') || command === 'help')) {
+if (!['cli', 'skills', 'embedding', 'access', 'auth', 'tunnel', 'host'].includes(command) && !sourceCommand && (argv.includes('--help') || argv.includes('-h') || command === 'help')) {
   console.log(USAGE);
   process.exit(0);
 }
@@ -96,6 +98,12 @@ try {
     case 'access': {
       const { runAccessCli } = await import('../src/access-cli.js');
       process.exitCode = await runAccessCli(argv.slice(1));
+      break;
+    }
+
+    case 'auth': {
+      const { runAuthCli } = await import('../src/auth-cli.js');
+      process.exitCode = await runAuthCli(argv.slice(1));
       break;
     }
 
@@ -192,13 +200,14 @@ try {
       break;
     }
 
-    case 'run': {
-      const { serveAgent } = await import('../src/server.js');
-      const { startAccessControl } = await import('../src/access-server.js');
+    case 'run':
+    case 'start':
+    case 'serve': {
+      const { startDreammateNodeDaemon } = await import('../src/cli.js');
       const { nodeIdentity } = await import('../src/identity.js');
-      const { server, registry, mcpSources, rebuilt } = await serveAgent({ port, host });
-      // 访问控制面单独绑一个只听回环的端口：公网够不到它，状态也只有一个写入方。
-      const access = await startAccessControl();
+      // Phase B-1 WP-5：:36908 数据面与 :36910 控制面共享同一个 AuthStore（默认 ~/.1agents/auth、
+      // 自举 dmi_、enforceTokenAuth: true、初始 audit 灰度模式），控制面单独绑回环端口。
+      const { server, registry, mcpSources, rebuilt, access, authStore } = await startDreammateNodeDaemon({ port, host });
       let stopping = false;
       const shutdown = (): void => {
         if (stopping) return;
@@ -220,6 +229,7 @@ try {
       console.log(`dreammate-node — ${identity.name} (${identity.node_id})  [${identity.source}]`);
       console.log(`  http://${host}:${port}/manifest`);
       console.log(`  访问控制面 http://127.0.0.1:${access.port}/access（仅本机回环）`);
+      console.log(`  鉴权模式 ${authStore.getMode()}（dreammate-node auth status）`);
       console.log(
         `  服务报备仅接受 localhost；已注册 ${registry.list().length} 个服务` +
           (rebuilt > 0 ? `（其中 ${rebuilt} 个是扫约定端口捡回来的）` : ''),

@@ -1,0 +1,711 @@
+/**
+ * Phase B-1 WP-5：`dreammate-node auth` CLI、access CLI dmi_ 适配、daemon 共享 AuthStore、
+ * stdio/CLI 自动取证（DREAMMATE_MCP_TOKEN）与 sync-clients 四客户端自动同步的完整单测。
+ */
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import type { AddressInfo } from 'node:net';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { getAccessControlAuthStore, startAccessControl } from '../src/access-server.js';
+import { runAccessCli } from '../src/access-cli.js';
+import { resolveAutoAuthToken, runAuthCli, upsertCodexDreammateConfig } from '../src/auth-cli.js';
+import { AuthStore } from '../src/auth-store.js';
+import { ServiceRegistry } from '../src/registry.js';
+import { createAgent, getAgentAuthStore } from '../src/server.js';
+import { callDreammateTool, createMcpServer } from '../src/mcp.js';
+import type { NodeDirectory } from '../src/node-directory.js';
+import { startDreammateNodeDaemon } from '../src/cli.js';
+
+// 这些测试全部用显式 --auth-dir / 临时 HOME 隔离，不能受宿主环境变量干扰。
+delete process.env.DREAMMATE_ISSUER_TOKEN;
+delete process.env.DREAMMATE_MCP_TOKEN;
+delete process.env.DREAMMATE_AUTH_DIR;
+
+const ENTRY = fileURLToPath(new URL('../bin/dreammate-node.ts', import.meta.url));
+
+interface CapturedAuth {
+  code: number;
+  stdout: string;
+  stderr: string;
+  json: Record<string, unknown>;
+}
+
+function parseJson(text: string): Record<string, unknown> {
+  try { return JSON.parse(text) as Record<string, unknown>; } catch { return {}; }
+}
+
+/** 截获 console 输出，直接调用 runAuthCli（同一进程）。 */
+async function runAuth(argv: string[]): Promise<CapturedAuth> {
+  const stdout: string[] = [];
+  const stderr: string[] = [];
+  const originalLog = console.log;
+  const originalError = console.error;
+  console.log = (...parts: unknown[]) => { stdout.push(parts.map(String).join(' ')); };
+  console.error = (...parts: unknown[]) => { stderr.push(parts.map(String).join(' ')); };
+  try {
+    const code = await runAuthCli(argv);
+    const out = stdout.join('\n');
+    return { code, stdout: out, stderr: stderr.join('\n'), json: parseJson(out) };
+  } finally {
+    console.log = originalLog;
+    console.error = originalError;
+  }
+}
+
+async function runAccess(argv: string[]): Promise<CapturedAuth> {
+  const stdout: string[] = [];
+  const stderr: string[] = [];
+  const originalLog = console.log;
+  const originalError = console.error;
+  console.log = (...parts: unknown[]) => { stdout.push(parts.map(String).join(' ')); };
+  console.error = (...parts: unknown[]) => { stderr.push(parts.map(String).join(' ')); };
+  try {
+    const code = await runAccessCli(argv);
+    const out = stdout.join('\n');
+    return { code, stdout: out, stderr: stderr.join('\n'), json: parseJson(out) };
+  } finally {
+    console.log = originalLog;
+    console.error = originalError;
+  }
+}
+
+interface ControlEnv {
+  dir: string;
+  authDir: string;
+  base: string;
+  dmi: string;
+  store: AuthStore;
+  close: () => Promise<void>;
+}
+
+/** 临时 :36910 控制面（随机端口）+ 临时 authDir（自举 dmi_）。 */
+async function startControl(): Promise<ControlEnv> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dreammate-auth-cli-'));
+  const authDir = path.join(dir, 'auth');
+  const control = await startAccessControl({
+    port: 0,
+    statePath: path.join(dir, 'access.json'),
+    tokenPath: path.join(dir, 'public-access.token'),
+    authDir,
+  });
+  const dmi = fs.readFileSync(path.join(authDir, 'issuer.token'), 'utf8').trim();
+  return {
+    dir, authDir, dmi, store: control.authStore,
+    base: `http://127.0.0.1:${control.port}`,
+    close: async () => { await control.close(); fs.rmSync(dir, { recursive: true, force: true }); },
+  };
+}
+
+function withCommon(env: ControlEnv, args: string[]): string[] {
+  return [...args, '--agent', env.base, '--auth-dir', env.authDir];
+}
+
+test('auth status / auth mode strict / auth mode audit：模式切换与秒级回滚', async () => {
+  const env = await startControl();
+  try {
+    const zero = await runAuth(withCommon(env, ['status']));
+    assert.equal(zero.code, 0, zero.stderr);
+    assert.equal(zero.json.mode, 'audit');
+    assert.deepEqual(zero.json.legacyUnauthSummary, []);
+    assert.deepEqual(zero.json.counts, { client: 0, session: 0, task: 0, total: 0 });
+
+    // 未持证旧请求（audit 混合模式）按 UA/路径汇总进 legacyUnauthSummary。
+    env.store.recordLegacyUnauth('curl/8.0 GET /services');
+    const withLegacy = await runAuth(withCommon(env, ['status']));
+    const legacy = withLegacy.json.legacyUnauthSummary as { sourceKey: string; count: number }[];
+    assert.equal(legacy.length, 1);
+    assert.equal(legacy[0]!.count, 1);
+
+    const strict = await runAuth(withCommon(env, ['mode', 'strict']));
+    assert.equal(strict.code, 0);
+    assert.equal(strict.json.mode, 'strict');
+    assert.equal(env.store.getMode(), 'strict');
+    assert.equal((await runAuth(withCommon(env, ['status']))).json.mode, 'strict');
+
+    // 秒级回滚：不重启客户端，只切回 audit。
+    const audit = await runAuth(withCommon(env, ['mode', 'audit']));
+    assert.equal(audit.code, 0);
+    assert.equal(audit.json.mode, 'audit');
+    assert.equal(env.store.getMode(), 'audit');
+    assert.equal((await runAuth(withCommon(env, ['status']))).json.mode, 'audit');
+
+    const bad = await runAuth(withCommon(env, ['mode', 'bogus']));
+    assert.equal(bad.code, 2);
+    assert.equal(env.store.getMode(), 'audit');
+  } finally { await env.close(); }
+});
+
+test('auth create-client --external → scope 热收紧 → revoke 秒级吊销（dmc_ / trusted-full）', async () => {
+  const env = await startControl();
+  try {
+    const created = await runAuth(withCommon(env, [
+      'create-client', 'partner-a', '--external', '--label', 'Partner A',
+    ]));
+    assert.equal(created.code, 0, created.stderr);
+    const token = created.json.token as string;
+    const jti = created.json.jti as string;
+    assert.match(token, /^dmc_/);
+    assert.equal(created.json.tokenType, 'client');
+    assert.equal((created.json.claims as Record<string, unknown>).clientId, 'partner-a');
+    assert.equal((created.json.claims as Record<string, unknown>).clientKind, 'external');
+    assert.equal((created.json.scope as Record<string, unknown>).profile, 'trusted-full');
+    assert.equal(created.json.label, 'Partner A');
+    assert.equal(env.store.verifyDataToken(token).ok, true);
+
+    // auth list 只返回记录、不泄露明文。
+    const listed = await runAuth(withCommon(env, ['list', '--type', 'client', '--client', 'partner-a']));
+    assert.equal(listed.code, 0);
+    assert.equal((listed.json.items as { jti: string }[]).length, 1);
+    assert.equal((listed.json.items as { jti: string }[])[0]!.jti, jti);
+    assert.equal(listed.stdout.includes(token), false, 'auth list 绝不输出明文');
+
+    // 原地热收紧：只改 Scope，不改 jti / 明文 / profile。
+    const scoped = await runAuth(withCommon(env, [
+      'scope', jti, '--denied-services', 'secret-svc', '--denied-methods', 'secret-svc:write', '--read-only', 'true',
+    ]));
+    assert.equal(scoped.code, 0, scoped.stderr);
+    const scope = scoped.json.scope as Record<string, unknown>;
+    assert.deepEqual(scope.deniedServices, ['secret-svc']);
+    assert.deepEqual(scope.deniedMethods, ['secret-svc:write']);
+    assert.equal(scope.readOnly, true);
+    assert.equal(scope.profile, 'trusted-full');
+    assert.equal(scoped.json.jti, jti);
+    assert.deepEqual(env.store.getToken(jti)!.scope.deniedServices, ['secret-svc']);
+
+    // 无 Scope 参数是参数错误（退出码 2）。
+    assert.equal((await runAuth(withCommon(env, ['scope', jti]))).code, 2);
+
+    const revoked = await runAuth(withCommon(env, ['revoke', jti, '--reason', 'test revoke']));
+    assert.equal(revoked.code, 0);
+    assert.equal(revoked.json.revoked, true);
+    assert.ok(typeof revoked.json.revoked_at === 'string');
+    const verify = env.store.verifyDataToken(token);
+    assert.equal(verify.ok, false);
+    if (!verify.ok) assert.equal(verify.errorCode, 'TOKEN_REVOKED');
+
+    const activeList = await runAuth(withCommon(env, ['list', '--type', 'client', '--client', 'partner-a']));
+    assert.equal((activeList.json.items as unknown[]).length, 0);
+    const allList = await runAuth(withCommon(env, ['list', '--type', 'client', '--client', 'partner-a', '--all']));
+    assert.equal((allList.json.items as { revoked_at: string | null }[]).length, 1);
+    assert.ok((allList.json.items as { revoked_at: string | null }[])[0]!.revoked_at);
+
+    // 未带 --external 默认 local-cli；--profile restricted 生效。
+    const local = await runAuth(withCommon(env, ['create-client', 'local-x', '--profile', 'restricted']));
+    assert.equal(local.code, 0);
+    assert.equal((local.json.claims as Record<string, unknown>).clientKind, 'local-cli');
+    assert.equal((local.json.scope as Record<string, unknown>).profile, 'restricted');
+  } finally { await env.close(); }
+});
+
+test('auth rotate 换新明文（旧明文立即失效）；auth audit 按 trace/session/job 只读查询', async () => {
+  const env = await startControl();
+  try {
+    const created = await runAuth(withCommon(env, ['create-client', 'rotate-me']));
+    const jti = created.json.jti as string;
+    const oldToken = created.json.token as string;
+
+    const rotated = await runAuth(withCommon(env, ['rotate', jti]));
+    assert.equal(rotated.code, 0, rotated.stderr);
+    const newToken = rotated.json.token as string;
+    assert.notEqual(newToken, oldToken);
+    assert.match(newToken, /^dmc_/);
+    assert.equal(rotated.json.jti, jti);
+    assert.equal(env.store.verifyDataToken(oldToken).ok, false);
+    assert.equal(env.store.verifyDataToken(newToken).ok, true);
+
+    env.store.appendAuditEvent({ event: 'mcp_tool_call', traceId: 'trace-wp5', sessionId: 'sess-wp5', jobId: 'job-wp5', decision: 'allow' });
+    env.store.appendAuditEvent({ event: 'mcp_tool_call', traceId: 'trace-other', sessionId: 'sess-other', decision: 'deny' });
+
+    const byTrace = await runAuth(withCommon(env, ['audit', '--trace', 'trace-wp5', '--limit', '5']));
+    assert.equal(byTrace.code, 0);
+    const items = byTrace.json.items as { traceId: string }[];
+    assert.equal(items.length, 1);
+    assert.equal(items[0]!.traceId, 'trace-wp5');
+    const bySession = await runAuth(withCommon(env, ['audit', '--session', 'sess-wp5']));
+    assert.equal((bySession.json.items as unknown[]).length, 1);
+    const byJob = await runAuth(withCommon(env, ['audit', '--job', 'job-wp5']));
+    assert.equal((byJob.json.items as unknown[]).length, 1);
+  } finally { await env.close(); }
+});
+
+test('auth 参数校验：未知子命令/未知参数/非 loopback agent 都是退出码 2', async () => {
+  const env = await startControl();
+  try {
+    assert.equal((await runAuth(['nope'])).code, 2);
+    assert.equal((await runAuth(withCommon(env, ['status', '--bogus', 'x']))).code, 2);
+    assert.equal((await runAuth(['status', '--agent', 'http://example.com:36910', '--auth-dir', env.authDir])).code, 2);
+  } finally { await env.close(); }
+});
+
+// ---------------------------------------------------------------------------
+// sync-clients
+// ---------------------------------------------------------------------------
+
+interface SyncHome {
+  home: string;
+  codexPath: string;
+  claudePath: string;
+  antigravityPath: string;
+  piPath: string;
+}
+
+function writeFile(file: string, content: string): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, content, 'utf8');
+}
+
+function makeSyncHome(): SyncHome {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dreammate-auth-cli-home-'));
+  const codexPath = path.join(home, '.codex', 'config.toml');
+  const claudePath = path.join(home, '.claude.json');
+  const antigravityPath = path.join(home, '.gemini', 'config', 'mcp_config.json');
+  const piPath = path.join(home, '.pi', 'agent', 'mcp.json');
+  writeFile(codexPath, [
+    '# Codex config — must survive',
+    'model = "gpt-5-codex"',
+    '',
+    '[mcp_servers.other]',
+    'command = "npx"',
+    'args = ["-y", "other-mcp"]',
+    'http_headers = { Authorization = "Bearer other-secret" }',
+    '',
+    '[mcp_servers.dreammate-node]',
+    'url = "http://127.0.0.1:36908/mcp"',
+    'enabled = true',
+    '',
+    '[profiles.default]',
+    'model = "gpt-5"',
+    '',
+  ].join('\n'));
+  writeFile(claudePath, JSON.stringify({
+    theme: 'dark',
+    mcpServers: {
+      other: { command: 'x', args: ['y'] },
+      'dreammate-node': { type: 'http', url: 'http://127.0.0.1:36908/mcp' },
+    },
+    extraTop: [1, 2, 3],
+  }, null, 2) + '\n');
+  writeFile(antigravityPath, JSON.stringify({
+    mcpServers: {
+      'dreammate-node': { url: 'http://127.0.0.1:36908/mcp', timeout: 5000 },
+      'keep-me': { url: 'http://example.invalid' },
+    },
+    otherTop: true,
+  }, null, 2) + '\n');
+  writeFile(piPath, JSON.stringify({
+    mcpServers: {
+      'dreammate-node': { url: 'http://127.0.0.1:36908/mcp', headers: { 'X-Keep': '1' } },
+    },
+  }, null, 2) + '\n');
+  return { home, codexPath, claudePath, antigravityPath, piPath };
+}
+
+function readToken(authDir: string, clientId: string): string {
+  return fs.readFileSync(path.join(authDir, 'clients', `${clientId}.token`), 'utf8').trim();
+}
+
+test('auth sync-clients --dry-run 只出计划不落盘不签发；真实同步四端幂等；--rotate 刷新', async () => {
+  const env = await startControl();
+  const syncHome = makeSyncHome();
+  try {
+    const snapshot = new Map<string, string>();
+    for (const file of [syncHome.codexPath, syncHome.claudePath, syncHome.antigravityPath, syncHome.piPath]) {
+      snapshot.set(file, fs.readFileSync(file, 'utf8'));
+    }
+
+    const dry = await runAuth(withCommon(env, ['sync-clients', '--home', syncHome.home, '--dry-run']));
+    assert.equal(dry.code, 0, dry.stderr);
+    assert.equal(dry.json.dryRun, true);
+    const dryClients = dry.json.clients as Record<string, unknown>[];
+    assert.equal(dryClients.length, 4);
+    for (const item of dryClients) assert.equal(item.tokenAction, 'would-issue');
+    for (const [file, before] of snapshot) assert.equal(fs.readFileSync(file, 'utf8'), before);
+    assert.equal(fs.existsSync(path.join(env.authDir, 'clients')), false, '--dry-run 不落盘');
+    assert.equal(env.store.listTokens().length, 0, '--dry-run 不签发');
+
+    const dryJson = JSON.parse(JSON.stringify(dry.json));
+    assert.equal(JSON.stringify(dryJson).includes('dmc_'), false, '--dry-run 不应出现明文 Token');
+
+    const real = await runAuth(withCommon(env, ['sync-clients', '--home', syncHome.home]));
+    assert.equal(real.code, 0, real.stderr);
+    assert.equal(real.json.ok, true);
+    assert.equal(real.json.changed, 4);
+    const clients = real.json.clients as { client: string; clientId: string; action: string; tokenAction: string; jti: string }[];
+    assert.deepEqual(clients.map(item => item.client), ['codex', 'claude', 'antigravity', 'pi']);
+    assert.deepEqual(clients.map(item => item.clientId), ['codex-cli', 'claude-code', 'antigravity', 'pi-standalone']);
+    for (const item of clients) {
+      assert.equal(item.action, 'updated');
+      assert.equal(item.tokenAction, 'issued');
+    }
+
+    const tokens: Record<string, string> = {
+      'codex-cli': readToken(env.authDir, 'codex-cli'),
+      'claude-code': readToken(env.authDir, 'claude-code'),
+      'antigravity': readToken(env.authDir, 'antigravity'),
+      'pi-standalone': readToken(env.authDir, 'pi-standalone'),
+    };
+    assert.equal(new Set(Object.values(tokens)).size, 4, '每个客户端独立 dmc_');
+    for (const value of Object.values(tokens)) assert.match(value, /^dmc_/);
+    for (const [clientId, value] of Object.entries(tokens)) {
+      assert.equal(fs.statSync(path.join(env.authDir, 'clients', `${clientId}.token`)).mode & 0o777, 0o600);
+      const record = env.store.listTokens({ tokenType: 'client', clientId })[0]!;
+      assert.equal(record.claims.clientKind, 'local-ide');
+      assert.equal(record.scope.profile, 'trusted-full');
+      assert.equal(env.store.verifyDataToken(value).ok, true);
+    }
+
+    // Codex TOML：只改 [mcp_servers.dreammate-node] 的 header，其它节与注释原样保留。
+    const codexText = fs.readFileSync(syncHome.codexPath, 'utf8');
+    assert.ok(codexText.includes(`Authorization = "Bearer ${tokens['codex-cli']}"`));
+    assert.ok(codexText.includes('[mcp_servers.other]'));
+    assert.ok(codexText.includes('Bearer other-secret'), '其他服务的 header 原样保留');
+    assert.ok(codexText.includes('[profiles.default]'));
+    assert.ok(codexText.includes('# Codex config — must survive'));
+    assert.equal(codexText.split('[mcp_servers.dreammate-node]').length - 1, 1);
+
+    // Claude / Antigravity / Pi：JSON 结构正确，其余条目与其他字段全部保留。
+    const claude = JSON.parse(fs.readFileSync(syncHome.claudePath, 'utf8')) as any;
+    assert.equal(claude.theme, 'dark');
+    assert.deepEqual(claude.extraTop, [1, 2, 3]);
+    assert.deepEqual(claude.mcpServers.other, { command: 'x', args: ['y'] });
+    assert.equal(claude.mcpServers['dreammate-node'].type, 'http');
+    assert.equal(claude.mcpServers['dreammate-node'].headers.Authorization, `Bearer ${tokens['claude-code']}`);
+    assert.equal(claude.mcpServers['dreammate-node'].url, 'http://127.0.0.1:36908/mcp');
+
+    const antigravity = JSON.parse(fs.readFileSync(syncHome.antigravityPath, 'utf8')) as any;
+    assert.equal(antigravity.otherTop, true);
+    assert.deepEqual(antigravity.mcpServers['keep-me'], { url: 'http://example.invalid' });
+    assert.equal(antigravity.mcpServers['dreammate-node'].timeout, 5000);
+    assert.equal(antigravity.mcpServers['dreammate-node'].headers.Authorization, `Bearer ${tokens['antigravity']}`);
+
+    const pi = JSON.parse(fs.readFileSync(syncHome.piPath, 'utf8')) as any;
+    assert.equal(pi.mcpServers['dreammate-node'].headers['X-Keep'], '1');
+    assert.equal(pi.mcpServers['dreammate-node'].headers.Authorization, `Bearer ${tokens['pi-standalone']}`);
+
+    for (const file of [syncHome.codexPath, syncHome.claudePath, syncHome.antigravityPath, syncHome.piPath]) {
+      assert.equal(fs.readFileSync(`${file}.bak`, 'utf8'), snapshot.get(file), '同目录 .bak 备份');
+    }
+
+    // 幂等：再跑一次不换 Token、不改文件。
+    const beforeSecond = new Map<string, string>();
+    for (const file of [syncHome.codexPath, syncHome.claudePath, syncHome.antigravityPath, syncHome.piPath]) {
+      beforeSecond.set(file, fs.readFileSync(file, 'utf8'));
+    }
+    const again = await runAuth(withCommon(env, ['sync-clients', '--home', syncHome.home]));
+    assert.equal(again.code, 0);
+    assert.equal(again.json.changed, 0);
+    for (const item of again.json.clients as { tokenAction: string; jti: string }[]) assert.equal(item.tokenAction, 'reused');
+    for (const [file, before] of beforeSecond) assert.equal(fs.readFileSync(file, 'utf8'), before);
+
+    // --rotate：换新 Token，旧 Token 立即失效，配置同步更新。
+    const rotated = await runAuth(withCommon(env, ['sync-clients', '--home', syncHome.home, '--rotate']));
+    assert.equal(rotated.code, 0);
+    assert.equal(rotated.json.changed, 4);
+    for (const item of rotated.json.clients as { tokenAction: string }[]) assert.equal(item.tokenAction, 'rotated');
+    const nextCodex = readToken(env.authDir, 'codex-cli');
+    assert.notEqual(nextCodex, tokens['codex-cli']);
+    assert.equal(env.store.verifyDataToken(tokens['codex-cli']).ok, false);
+    assert.equal(env.store.verifyDataToken(nextCodex).ok, true);
+    assert.ok(fs.readFileSync(syncHome.codexPath, 'utf8').includes(`Bearer ${nextCodex}`));
+  } finally {
+    await env.close();
+    fs.rmSync(syncHome.home, { recursive: true, force: true });
+  }
+});
+
+test('auth sync-clients 只处理已存在的客户端；--clients 显式指定才创建缺失配置', async () => {
+  const env = await startControl();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dreammate-auth-cli-home2-'));
+  try {
+    writeFile(path.join(home, '.claude.json'), JSON.stringify({ mcpServers: {} }) + '\n');
+    const detected = await runAuth(withCommon(env, ['sync-clients', '--home', home]));
+    assert.equal(detected.code, 0);
+    const clients = detected.json.clients as { client: string }[];
+    assert.deepEqual(clients.map(item => item.client), ['claude']);
+    assert.equal(fs.existsSync(path.join(home, '.codex', 'config.toml')), false);
+
+    const explicit = await runAuth(withCommon(env, ['sync-clients', '--home', home, '--clients', 'pi']));
+    assert.equal(explicit.code, 0);
+    assert.deepEqual((explicit.json.clients as { client: string }[]).map(item => item.client), ['pi']);
+    assert.equal(fs.existsSync(path.join(home, '.pi', 'agent', 'mcp.json')), true);
+
+    const bad = await runAuth(withCommon(env, ['sync-clients', '--home', home, '--clients', 'nope']));
+    assert.equal(bad.code, 2);
+  } finally {
+    await env.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('JSON 配置保留字段 / Codex TOML 三种 http_headers 结构（inline、子表、缺省）', () => {
+  // 已有 inline table 的其它 key 要合并而非覆盖。
+  const inline = upsertCodexDreammateConfig([
+    '[mcp_servers.dreammate-node]',
+    'url = "http://old/mcp"',
+    'http_headers = { "X-Trace" = "1", Authorization = "Bearer old" }',
+    '',
+  ].join('\n'), 'http://new/mcp', 'dmc_new');
+  assert.ok(inline.includes('"X-Trace" = "1"'));
+  assert.ok(inline.includes('Authorization = "Bearer dmc_new"'));
+  assert.ok(!inline.includes('Bearer old'));
+  assert.ok(inline.includes('url = "http://new/mcp"'));
+
+  // 子表结构。
+  const sub = upsertCodexDreammateConfig([
+    '[mcp_servers.dreammate-node]',
+    'url = "http://old/mcp"',
+    '',
+    '[mcp_servers.dreammate-node.http_headers]',
+    'X-Other = "yes"',
+    '',
+  ].join('\n'), 'http://new/mcp', 'dmc_new');
+  assert.ok(sub.includes('X-Other = "yes"'));
+  assert.ok(sub.includes('Authorization = "Bearer dmc_new"'));
+
+  // 没有任何 http_headers：追加到该节末尾，不碰下一节。
+  const missing = upsertCodexDreammateConfig([
+    '[mcp_servers.dreammate-node]',
+    'url = "http://old/mcp"',
+    '',
+    '[other]',
+    'key = "v"',
+    '',
+  ].join('\n'), 'http://new/mcp', 'dmc_new');
+  assert.ok(missing.includes('http_headers = { Authorization = "Bearer dmc_new" }'));
+  assert.ok(missing.includes('[other]\nkey = "v"'));
+
+  // 完全没有该节：新建一节。
+  const created = upsertCodexDreammateConfig('model = "x"\n', 'http://new/mcp', 'dmc_new');
+  assert.ok(created.includes('[mcp_servers.dreammate-node]'));
+  assert.ok(created.includes('http_headers = { Authorization = "Bearer dmc_new" }'));
+});
+
+// ---------------------------------------------------------------------------
+// access CLI 自动带 dmi_
+// ---------------------------------------------------------------------------
+
+test('access status 自动带 dmi_ 通过 :36910 鉴权；缺 dmi_ 时 401 失败', async () => {
+  const env = await startControl();
+  const emptyHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dreammate-auth-cli-access-'));
+  const previousHome = process.env.HOME;
+  try {
+    // 无 dmi_：:36910 现在强制 dmi_ 硬鉴权 → 401，退出码 1。
+    process.env.HOME = emptyHome;
+    const noAuth = await runAccess(['status', '--agent', env.base]);
+    assert.equal(noAuth.code, 1);
+
+    // 显式 --auth-dir（读 <authDir>/issuer.token）→ 自动附带 Authorization: Bearer dmi_ → 200。
+    const byDir = await runAccess(['status', '--agent', env.base, '--auth-dir', env.authDir]);
+    assert.equal(byDir.code, 0, byDir.stderr);
+    assert.equal(byDir.json.enabled, false);
+
+    // DREAMMATE_ISSUER_TOKEN 优先（这里同时给错 auth-dir 也能过）。
+    process.env.DREAMMATE_ISSUER_TOKEN = env.dmi;
+    try {
+      const byEnv = await runAccess(['status', '--agent', env.base, '--auth-dir', path.join(emptyHome, 'nope')]);
+      assert.equal(byEnv.code, 0, byEnv.stderr);
+    } finally { delete process.env.DREAMMATE_ISSUER_TOKEN; }
+  } finally {
+    process.env.HOME = previousHome;
+    await env.close();
+    fs.rmSync(emptyHome, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// stdio MCP / runMcpServer 自动取证
+// ---------------------------------------------------------------------------
+
+interface StrictAgentEnv {
+  base: string;
+  store: AuthStore;
+  close: () => Promise<void>;
+}
+
+async function startStrictAgent(): Promise<StrictAgentEnv> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dreammate-auth-cli-agent-'));
+  const store = new AuthStore({ authDir: dir });
+  store.setMode('strict');
+  const registry = new ServiceRegistry({ storagePath: false });
+  const agent = createAgent({ registry, authStore: store, mcpSources: { storagePath: false } });
+  await new Promise<void>(resolve => agent.server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${(agent.server.address() as AddressInfo).port}`;
+  return {
+    base, store,
+    close: async () => {
+      await new Promise<void>(resolve => { agent.server.close(() => resolve()); agent.server.closeAllConnections(); });
+      await agent.mcpSources.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+async function withInMemoryMcp<T>(options: Parameters<typeof createMcpServer>[0], body: (client: Client) => Promise<T>): Promise<T> {
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const server = createMcpServer(options);
+  await server.connect(serverTransport);
+  const client = new Client({ name: 'auth-cli-test', version: '1.0.0' }, { capabilities: {} });
+  await client.connect(clientTransport);
+  try { return await body(client); } finally { await client.close(); await server.close(); }
+}
+
+test('stdio MCP：McpOptions.authToken 透传 Bearer 到本机 :36908（strict 成功）；无 token 被 401', async () => {
+  const agent = await startStrictAgent();
+  try {
+    const issued = agent.store.issueToken({
+      tokenType: 'client', claims: { clientId: 'local-cli', clientKind: 'local-cli', issuer: 'test' },
+      scope: { profile: 'trusted-full' },
+    });
+
+    const ok = await withInMemoryMcp({ agentUrl: agent.base, authToken: issued.token }, client =>
+      client.callTool({ name: 'dreammate_list_services', arguments: {} }));
+    assert.notEqual(ok.isError, true, '带 authToken 的 strict 请求应成功');
+
+    const denied = await withInMemoryMcp({ agentUrl: agent.base }, client =>
+      client.callTool({ name: 'dreammate_list_services', arguments: {} }));
+    assert.equal(denied.isError, true, 'strict 无 token 应 401 失败');
+  } finally { await agent.close(); }
+});
+
+test('远端节点绝不泄露本机 dmc_（authToken 只附给同 origin 回环 :36908）', async () => {
+  const agent = await startStrictAgent();
+  const seen: http.IncomingHttpHeaders[] = [];
+  const remote = http.createServer((req, res) => {
+    seen.push(req.headers);
+    const payload = JSON.stringify({ node: 'remote-x', services: [] });
+    res.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) });
+    res.end(payload);
+  });
+  await new Promise<void>(resolve => remote.listen(0, '127.0.0.1', resolve));
+  try {
+    const remoteBase = `http://127.0.0.1:${(remote.address() as AddressInfo).port}`;
+    const directory: NodeDirectory = {
+      format: 'dreammate.nodes', version: 1, exported_at: new Date().toISOString(), default_node: 'remote-x',
+      nodes: [{ node_id: 'node-remote', name: 'remote-x', type: 'linux', agent_url: remoteBase }],
+    };
+    const issued = agent.store.issueToken({
+      tokenType: 'client', claims: { clientId: 'local-cli', clientKind: 'local-cli', issuer: 'test' },
+      scope: { profile: 'trusted-full' },
+    });
+    await callDreammateTool('dreammate_list_services', { node: 'remote-x' }, {
+      agentUrl: agent.base, nodeDirectory: directory, authToken: issued.token,
+    });
+    assert.ok(seen.length > 0, '远端节点确实收到请求');
+    for (const headers of seen) assert.equal(headers.authorization, undefined, '远端节点不得收到 Authorization');
+
+    // 同一 authToken 对本机是附带的（对照）。
+    const local = await callDreammateTool('dreammate_list_services', {}, { agentUrl: agent.base, authToken: issued.token });
+    assert.notEqual(local.isError, true);
+  } finally {
+    await new Promise<void>(resolve => { remote.close(() => resolve()); remote.closeAllConnections(); });
+    await agent.close();
+  }
+});
+
+test('runMcpServer（stdio）自动读 DREAMMATE_MCP_TOKEN → strict :36908 成功', async () => {
+  const agent = await startStrictAgent();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dreammate-auth-cli-stdio-'));
+  try {
+    const issued = agent.store.issueToken({
+      tokenType: 'client', claims: { clientId: 'local-cli', clientKind: 'local-cli', issuer: 'test' },
+      scope: { profile: 'trusted-full' },
+    });
+    const childEnv = Object.fromEntries(Object.entries(process.env).filter(([, value]) => value !== undefined)) as Record<string, string>;
+    childEnv.HOME = home;
+    childEnv.DREAMMATE_MCP_TOKEN = issued.token;
+    childEnv.TSX_DISABLE_CACHE = '1';
+    delete childEnv.DREAMMATE_ISSUER_TOKEN;
+
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: ['--import', 'tsx', ENTRY, 'mcp', '--agent', agent.base, '--mcp-config', 'none'],
+      env: childEnv,
+      stderr: 'pipe',
+    });
+    const client = new Client({ name: 'auth-cli-stdio-test', version: '1.0.0' }, { capabilities: {} });
+    try {
+      await client.connect(transport);
+      const listed = await client.listTools();
+      assert.ok(listed.tools.some(tool => tool.name === 'dreammate_list_services'));
+      const result = await client.callTool({ name: 'dreammate_list_services', arguments: {} });
+      assert.notEqual(result.isError, true, 'DREAMMATE_MCP_TOKEN 应自动透传到 strict :36908');
+    } finally { await client.close(); }
+  } finally {
+    await agent.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('resolveAutoAuthToken：env → cli.token 缓存 → 首次静默申请 local-cli dmc_ 并 0600 落盘', async () => {
+  const env = await startControl();
+  try {
+    // env 优先。
+    assert.equal(await resolveAutoAuthToken({ authDir: env.authDir, env: { DREAMMATE_MCP_TOKEN: 'dmc_env_override' } }), 'dmc_env_override');
+
+    // 无缓存但本机有 dmi_ + :36910 可达 → 静默申请 clientId=local-cli 的 dmc_。
+    const token = await resolveAutoAuthToken({ authDir: env.authDir, controlUrl: env.base, env: {} });
+    assert.ok(token && token.startsWith('dmc_'));
+    const tokenFile = path.join(env.authDir, 'clients', 'cli.token');
+    assert.equal(fs.readFileSync(tokenFile, 'utf8').trim(), token);
+    assert.equal(fs.statSync(tokenFile).mode & 0o777, 0o600);
+    const record = env.store.listTokens({ tokenType: 'client', clientId: 'local-cli' })[0]!;
+    assert.equal(record.claims.clientId, 'local-cli');
+    assert.equal(record.scope.profile, 'trusted-full');
+    assert.equal(env.store.verifyDataToken(token).ok, true);
+
+    // 第二次走缓存，不重复签发。
+    const again = await resolveAutoAuthToken({ authDir: env.authDir, controlUrl: env.base, env: {} });
+    assert.equal(again, token);
+    assert.equal(env.store.listTokens({ tokenType: 'client', clientId: 'local-cli' }).length, 1);
+
+    // 无 dmi_ 且控制面不可达：静默返回 undefined，不抛错。
+    const missing = await resolveAutoAuthToken({ authDir: fs.mkdtempSync(path.join(os.tmpdir(), 'dreammate-auth-cli-missing-')), controlUrl: 'http://127.0.0.1:1', env: {}, timeoutMs: 200 });
+    assert.equal(missing, undefined);
+  } finally { await env.close(); }
+});
+
+test('daemon 启动接线：:36908 与 :36910 共享同一个 AuthStore，默认 audit 且 enforceTokenAuth 开启', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dreammate-auth-cli-daemon-'));
+  const authDir = path.join(dir, 'auth');
+  const started = await startDreammateNodeDaemon({
+    host: '127.0.0.1', port: 0, authDir,
+    accessControlPort: 0, accessControlHost: '127.0.0.1',
+    accessStatePath: path.join(dir, 'access.json'), accessTokenPath: path.join(dir, 'access.token'),
+    rediscover: false,
+  });
+  try {
+    assert.equal(getAgentAuthStore(started.server), started.authStore, ':36908 与控制面必须共享同一个 AuthStore');
+    assert.equal(getAccessControlAuthStore(started.access.server), started.authStore);
+    assert.equal(started.authStore.getMode(), 'audit', '升级默认 audit 灰度模式');
+    assert.ok(fs.existsSync(path.join(authDir, 'issuer.token')), '首次启动自举 dmi_');
+    assert.equal((fs.statSync(path.join(authDir, 'issuer.token')).mode & 0o777), 0o600);
+
+    const agentBase = `http://127.0.0.1:${started.port}`;
+    // audit 混合模式：未持证旧请求暂放行。
+    assert.equal((await fetch(`${agentBase}/services`)).status, 200);
+
+    started.authStore.setMode('strict');
+    const missing = await fetch(`${agentBase}/services`);
+    assert.equal(missing.status, 401);
+    assert.equal((await missing.json() as { error_code: string }).error_code, 'TOKEN_MISSING');
+
+    const issued = started.authStore.issueToken({
+      tokenType: 'client', claims: { clientId: 'local-cli', clientKind: 'local-cli', issuer: 'test' },
+      scope: { profile: 'trusted-full' },
+    });
+    assert.equal((await fetch(`${agentBase}/services`, { headers: { authorization: `Bearer ${issued.token}` } })).status, 200);
+  } finally {
+    started.registry.stop();
+    await started.access.close();
+    await new Promise<void>(resolve => { started.server.close(() => resolve()); started.server.closeAllConnections(); });
+    await started.mcpSources.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

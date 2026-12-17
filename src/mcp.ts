@@ -36,6 +36,7 @@ import { installMcpReload } from './mcp-runtime.js';
 import { loadPrivateMcpSources, type PrivateMcpSources } from './mcp-client-sources.js';
 import { DEVICE_INFO_PROTOCOL, parseDeviceInfo } from './device-info.js';
 import { needsTypeRestore, restoreTypedParams } from './param-types.js';
+import { resolveAutoAuthToken } from './auth-cli.js';
 import {
   authContextScope,
   evaluateMcpTool,
@@ -81,6 +82,13 @@ export interface McpOptions {
   authContext?: AuthContext;
   /** Phase B-1 审计落盘；每次 MCP tools/call 追加一条结构化审计记录。 */
   authStore?: AuthStore;
+  /**
+   * Phase B-1 §5.4：stdio / 一次性 CLI 自动取证的本机 dmc_。
+   * 只在本机回环 :36908 网关请求附带 Bearer；远端节点绝不透传本机 Token 原文。
+   */
+  authToken?: string;
+  /** Phase B-1：认证根目录（默认 ~/.1agents/auth），stdio 自动取证缓存用。 */
+  authDir?: string;
 }
 
 const DEFAULT_AGENT_URL = `http://127.0.0.1:${DEFAULT_PORTS['node-agent']}`;
@@ -611,6 +619,13 @@ function isLocalGatewayUrl(agentUrl: string, url: string | undefined): boolean {
   return url.replace(/\/+$/, '') === agentUrl.replace(/\/+$/, '');
 }
 
+function isLoopbackGatewayUrl(agentUrl: string): boolean {
+  try {
+    const host = new URL(agentUrl).hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    return host === 'localhost' || host === '::1' || (isIP(host) === 4 && host.startsWith('127.'));
+  } catch { return false; }
+}
+
 /**
  * 内部回环调用的转发头（§3.4 跨节点调用 + §7 下游预留头）：
  * - 同机回环（targetUrl === agentUrl）复用同一个 Bearer Token，防止 strict 模式被 401 拦掉；
@@ -618,14 +633,18 @@ function isLocalGatewayUrl(agentUrl: string, url: string | undefined): boolean {
  */
 function authOutboundHeaders(agentUrl: string, targetUrl: string | undefined, options: McpOptions): Record<string, string> {
   const context = options.authContext;
-  if (!context) return {};
+  const sameGateway = isLocalGatewayUrl(agentUrl, targetUrl ?? agentUrl);
+  // §5.4 stdio / 一次性 CLI 的 authToken 只属于本机 :36908：必须是回环且同 origin，绝不发给远端节点。
+  const localAuthToken = sameGateway && isLoopbackGatewayUrl(agentUrl) ? options.authToken : undefined;
+  if (!context) return localAuthToken ? { authorization: `Bearer ${localAuthToken}` } : {};
   const headers: Record<string, string> = {};
   if (context.traceId) headers['x-dreammate-trace-id'] = context.traceId;
   const claims = context.record?.claims;
   if (claims?.sessionId) headers['x-dreammate-caller-session'] = claims.sessionId;
   if (claims?.roleId) headers['x-dreammate-caller-role'] = claims.roleId;
-  if (isLocalGatewayUrl(agentUrl, targetUrl ?? agentUrl) && context.token) {
-    headers.authorization = `Bearer ${context.token}`;
+  const bearer = context.token ?? localAuthToken;
+  if (sameGateway && bearer) {
+    headers.authorization = `Bearer ${bearer}`;
   }
   return headers;
 }
@@ -1846,6 +1865,12 @@ export async function runMcpServer(options: McpOptions = {}): Promise<void> {
     if (startupBytes > 0) process.stdin.unshift(Buffer.concat(startupInput, startupBytes));
     startupInput.length = 0;
     if (ownedSources) options = { ...options, privateMcpSources: ownedSources };
+    // Phase B-1 §5.4：stdio 自动取证 options.authToken → DREAMMATE_MCP_TOKEN → clients/cli.token。
+    // 缺失且本机有 dmi_ 时静默向 :36910 申请 local-cli dmc_ 并 0600 缓存；失败不中断。
+    if (!options.authToken) {
+      const autoToken = await resolveAutoAuthToken({ authDir: options.authDir, controlUrl: options.accessUrl });
+      if (autoToken) options = { ...options, authToken: autoToken };
+    }
     server = createMcpServer(options);
     removeReloadHandler = installMcpReload(server, options);
     server.onclose = () => { void cleanup(); };

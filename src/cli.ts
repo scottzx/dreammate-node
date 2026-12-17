@@ -7,6 +7,47 @@ import { callDreammateTool, MCP_TOOLS } from './mcp.js';
 import { loadPrivateMcpSources } from './mcp-client-sources.js';
 import { directoryNodeUrl, directoryPath, exportDirectory, findDirectoryNode, gatewayUrl, loadDirectory,
   parseDirectory, saveDirectory, type NodeDirectory } from './node-directory.js';
+import { AuthStore } from './auth-store.js';
+import { startAccessControl } from './access-server.js';
+import { serveAgent } from './server.js';
+import { resolveAutoAuthToken } from './auth-cli.js';
+
+// `dreammate-node auth <subcommand>` 顶层子命令的处理器（由 bin/dreammate-node.ts 调度）。
+export { runAuthCli } from './auth-cli.js';
+
+/**
+ * Phase B-1 WP-5：daemon 启动接线（`dreammate-node run|start|serve`）。
+ * :36908 数据面与 :36910 控制面必须共享同一个 AuthStore 实例：
+ * 默认 ~/.1agents/auth（自举 dmi_），enforceTokenAuth: true，初始 audit 灰度模式
+ * （AuthStore 默认 state.mode = audit，升级零中断）。
+ */
+export interface StartDaemonOptions {
+  host?: string;
+  port?: number;
+  authDir?: string;
+  accessStatePath?: string;
+  accessTokenPath?: string;
+  accessControlPort?: number;
+  accessControlHost?: string;
+  rediscover?: boolean;
+}
+
+export async function startDreammateNodeDaemon(options: StartDaemonOptions = {}) {
+  const authStore = new AuthStore({ authDir: options.authDir });
+  authStore.ensureIssuerToken();
+  const served = await serveAgent({
+    host: options.host, port: options.port, authStore, enforceTokenAuth: true,
+    ...(options.rediscover !== undefined ? { rediscover: options.rediscover } : {}),
+  });
+  const access = await startAccessControl({
+    authStore,
+    port: options.accessControlPort,
+    host: options.accessControlHost,
+    ...(options.accessStatePath !== undefined ? { statePath: options.accessStatePath } : {}),
+    ...(options.accessTokenPath !== undefined ? { tokenPath: options.accessTokenPath } : {}),
+  });
+  return { ...served, access, authStore };
+}
 
 export const CLI_USAGE = `dreammate-node cli — 执行一次，输出 JSON 后退出；不启动本机 agent
 
@@ -228,7 +269,9 @@ export async function runCli(argv: string[]): Promise<number> {
       cliError('请先 cli nodes import --file nodes.json，或用 --agent URL / DREAMMATE_AGENT_URL 指定在线网关', 'INVALID_ARGUMENT');
       return 2;
     }
-    const result = await callDreammateTool(tool, args, { agentUrl, nodeDirectory, privateMcpSources });
+    // Phase B-1 §5.4：一次性 CLI 自动取证（DREAMMATE_MCP_TOKEN → clients/cli.token → 静默申请）。
+    const authToken = await resolveAutoAuthToken();
+    const result = await callDreammateTool(tool, args, { agentUrl, nodeDirectory, privateMcpSources, authToken });
     if (cliIsFinishing()) return 1;
     console.log(JSON.stringify(result, null, 2));
     return result.isError ? 1 : 0;
