@@ -13,6 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   matchesAnyScopePattern,
+  type AuthMode,
   type AuthErrorCode,
   type SkillVisibilityScope,
   type TokenRecord,
@@ -24,6 +25,64 @@ export interface PolicyDecision {
   allow: boolean;
   errorCode?: AuthErrorCode;
   reason?: string;
+}
+
+/**
+ * Phase B-1 默认治理黑名单：普通 Agent 经 dreammate-node 直调底层派单接口默认封禁。
+ * 供 WP-4 DSH 插件与上游策略翻译成 `scope.deniedMethods` 默认项复用。
+ */
+export const DEFAULT_AGENT_DENIED_METHODS = [
+  'a2a-gateway:execution_submit',
+  'a2a-gateway:remote_agent_spawn',
+] as const;
+
+/**
+ * 统一鉴权中间件按请求产出的鉴权上下文（:36908 HTTP 数据面 / POST /mcp 共用）。
+ * - record 为已验证的 TokenRecord；audit 模式无 Token 的本机旧请求 / dmk_ 公网兼容时为 null。
+ * - token 是已校验的 Bearer 原文，只用于同机回环内部调用复用，绝不写入审计。
+ */
+export interface AuthContext {
+  record: TokenRecord | null;
+  traceId: string;
+  traceOverrideIgnored: boolean;
+  authMode: AuthMode;
+  transport: string;
+  /** 已校验的 Bearer 原文；只用在本机回环，远端节点绝不透传。 */
+  token?: string;
+  /** token=已验证 Token；legacy-unauth=audit 模式无 Token 回环旧请求；public-legacy=dmk_ 公网兼容 */
+  kind?: 'token' | 'legacy-unauth' | 'public-legacy';
+  /** 生效 Scope（record.scope 的镜像；无 record 的 legacy 放行为 trusted-full）。 */
+  scope?: TokenScope;
+}
+
+/** 取 AuthContext 的生效 Scope（未传 AuthContext 表示旧路径不做 Scope 过滤）。 */
+export function authContextScope(context: AuthContext | null | undefined): TokenScope | undefined {
+  if (!context) return undefined;
+  return context.scope ?? context.record?.scope;
+}
+
+function isLocalNodeAlias(node: string): boolean {
+  const value = node.toLowerCase();
+  return value === 'local' || value === 'localhost' || value === '127.0.0.1' || value === '::1';
+}
+
+/** 节点维度 allowedNodes 白名单判定（restricted 默认 ["localhost"]，支持 "*"）。 */
+export function evaluateNodeAccess(scope: TokenScope, node: string | null | undefined): PolicyDecision {
+  const allowedNodes = scope.allowedNodes ?? (scope.profile === 'restricted' ? ['localhost'] : undefined);
+  if (allowedNodes === undefined) return allow();
+  const candidate = typeof node === 'string' && node ? node : 'localhost';
+  if (matchesAnyScopePattern(allowedNodes, candidate)) return allow();
+  if (isLocalNodeAlias(candidate)
+    && allowedNodes.some(pattern => pattern === 'localhost' || pattern === '127.0.0.1' || pattern === '*')) {
+    return allow();
+  }
+  return deny(`节点 ${candidate} 不在 allowedNodes 白名单`);
+}
+
+/** 服务契约里方法是否显式声明 `readOnly: true`（readOnly Scope 下唯一自动放行依据）。 */
+export function isMethodDescriptorReadOnly(descriptor: unknown): boolean {
+  return Boolean(descriptor && typeof descriptor === 'object'
+    && (descriptor as { readOnly?: unknown }).readOnly === true);
 }
 
 function allow(): PolicyDecision {

@@ -30,11 +30,25 @@ import { installSkillPackage, listSkillArchive } from './skills.js';
 import { withRequestTimeout } from './request-timeout.js';
 import { pageResponse, parsePageOptions } from './tool-search.js';
 import { discoverEmbeddingProviders } from './embedding-providers.js';
-import { scanSkillCatalog } from './skill-catalog.js';
+import { scanSkillCatalog, type SkillCatalogScan } from './skill-catalog.js';
+import type { SkillSummary } from './skill-sources.js';
 import { installMcpReload } from './mcp-runtime.js';
 import { loadPrivateMcpSources, type PrivateMcpSources } from './mcp-client-sources.js';
 import { DEVICE_INFO_PROTOCOL, parseDeviceInfo } from './device-info.js';
 import { needsTypeRestore, restoreTypedParams } from './param-types.js';
+import {
+  authContextScope,
+  evaluateMcpTool,
+  evaluateMethodInvoke,
+  evaluateNodeAccess,
+  evaluateServiceAccess,
+  evaluateSkillAccess,
+  isMethodDescriptorReadOnly,
+  applySkillHints,
+  type AuthContext,
+} from './auth-policy.js';
+import type { AuthStore } from './auth-store.js';
+import type { TokenScope } from './auth-types.js';
 
 // Follow the handler generation during SIGHUP reloads so a resident client does
 // not retain the old search deadlines through Node's dependency module cache.
@@ -60,6 +74,13 @@ export interface McpOptions {
   accessUrl?: string;
   /** 只暴露这些工具。不设则暴露当前入口允许的全部工具。 */
   allowedTools?: readonly string[];
+  /**
+   * Phase B-1 统一鉴权上下文（:36908 数据面 / POST /mcp 按请求解析后注入）。
+   * 未设置表示旧入口（stdio 本地 / 无鉴权单测）不做 Scope 过滤。
+   */
+  authContext?: AuthContext;
+  /** Phase B-1 审计落盘；每次 MCP tools/call 追加一条结构化审计记录。 */
+  authStore?: AuthStore;
 }
 
 const DEFAULT_AGENT_URL = `http://127.0.0.1:${DEFAULT_PORTS['node-agent']}`;
@@ -69,7 +90,7 @@ function nodeBaseUrl(localAgentUrl: string, node: NetworkNode): string {
 }
 
 /** Resolve before sending a request. Never replay a mutation after a network error. */
-async function resolveNodeBaseUrl(localAgentUrl: string, node?: string, directory?: NodeDirectory): Promise<string> {
+async function resolveNodeBaseUrl(localAgentUrl: string, node?: string, directory?: NodeDirectory, options?: McpOptions): Promise<string> {
   if (node === '@client') throw new Error('@client 仅支持当前进程私有 MCP 的 search/services/inspect/invoke，不是网络节点');
   if (!node || node === 'localhost' || node === '127.0.0.1') return localAgentUrl;
   if (/^https?:\/\//.test(node)) return node.replace(/\/+$/, '');
@@ -84,7 +105,10 @@ async function resolveNodeBaseUrl(localAgentUrl: string, node?: string, director
   const wanted = node.toLowerCase().replace(/\.$/, '');
   let nodes: NetworkNode[] = [];
   try {
-    const response = await fetch(`${localAgentUrl}/nodes`, { signal: AbortSignal.timeout(3000) });
+    const response = await fetch(`${localAgentUrl}/nodes`, {
+      signal: AbortSignal.timeout(3000),
+      headers: options ? authOutboundHeaders(localAgentUrl, localAgentUrl, options) : undefined,
+    });
     if (response.ok) {
       const data = await response.json() as { nodes?: NetworkNode[] };
       if (Array.isArray(data.nodes)) nodes = data.nodes;
@@ -124,13 +148,16 @@ interface NodeScan {
   error_code?: string;
 }
 
-async function scanServices(url: string, node: string) {
+async function scanServices(url: string, node: string, options?: McpOptions, agentUrl?: string) {
   const networkNode = node === '@client' ? url : node;
   const scan: NodeScan = { node: networkNode, url, status: 'ok', checked_at: new Date().toISOString() };
   let services: (RegisteredService & { node: string; gateway_url: string })[] = [];
   try {
     const res = await withRequestTimeout(async signal => {
-      const response = await fetch(`${url}/services`, { signal });
+      const response = await fetch(`${url}/services`, {
+        signal,
+        headers: agentUrl && options ? authOutboundHeaders(agentUrl, url, options) : undefined,
+      });
       const data = response.ok ? await response.json() : await response.body?.cancel();
       return { status: response.status, ok: response.ok, data };
     }, 3000);
@@ -195,7 +222,10 @@ async function discoverTargets(agentUrl: string, node: string | undefined, optio
     targets = options.nodeDirectory.nodes.map(n => ({ url: directoryNodeUrl(n), name: n.name }));
   } else if (node === 'all') {
     try {
-      const response = await fetch(`${agentUrl}/nodes`, { signal: AbortSignal.timeout(3000) });
+      const response = await fetch(`${agentUrl}/nodes`, {
+        signal: AbortSignal.timeout(3000),
+        headers: authOutboundHeaders(agentUrl, agentUrl, options),
+      });
       if (!response.ok) { await response.body?.cancel(); throw new Error(`HTTP ${response.status}`); }
       const data = await response.json() as { nodes: NetworkNode[] };
       if (!Array.isArray(data.nodes) || data.nodes.length === 0) throw new Error('Invalid or empty node topology');
@@ -208,14 +238,14 @@ async function discoverTargets(agentUrl: string, node: string | undefined, optio
       discovery = { status: 'failed', error: `节点发现失败，仅扫描本机: ${error instanceof Error ? error.message : String(error)}` };
       targets = [{ url: agentUrl, name: 'local' }];
     }
-  } else targets = [{ url: await resolveNodeBaseUrl(agentUrl, node, options.nodeDirectory), name: node || 'local' }];
+  } else targets = [{ url: await resolveNodeBaseUrl(agentUrl, node, options.nodeDirectory, options), name: node || 'local' }];
   return { targets, discovery };
 }
 
 async function discoverServices(agentUrl: string, node: string | undefined, options: McpOptions) {
   const { targets, discovery } = node === '@client' ? { targets: [], discovery: { status: 'ok' } }
     : await discoverTargets(agentUrl, node, options);
-  const batches = await Promise.all(targets.map(t => scanServices(t.url, t.name)));
+  const batches = await Promise.all(targets.map(t => scanServices(t.url, t.name, options, agentUrl)));
   if (node === undefined || node === 'all' || node === '@client') {
     if (options.privateMcpSources) batches.push({
       scan: { node: '@client', url: 'client-private:', status: 'ok', checked_at: new Date().toISOString() },
@@ -243,9 +273,11 @@ async function discoverSkills(agentUrl: string, node: string, options: McpOption
   const batches = await Promise.all(targets.map(async target => {
     // A failed gateway probe already bounds unreachable nodes to three seconds.
     // Reachable skill providers get a separate budget for each catalog page.
-    const services = await scanServices(target.url, target.name);
+    const services = await scanServices(target.url, target.name, options, agentUrl);
     if (services.scan.status !== 'ok') return { scan: services.scan, skills: [], services: [], providerScan: services.scan };
-    const catalog = await scanSkillCatalog(target.url, target.name);
+    const catalog = options.authContext
+      ? await scanSkillCatalogAuthorized(agentUrl, target.url, target.name, options)
+      : await scanSkillCatalog(target.url, target.name);
     return { ...catalog, services: services.services, providerScan: services.scan };
   }));
   const scans = batches.map(batch => batch.scan);
@@ -560,10 +592,174 @@ export const MCP_TOOLS: Tool[] = [
 /** 公网 HTTP 入口永远不暴露的本机管理工具。 */
 export const LOCAL_ONLY_MCP_TOOLS = ['dreammate_access'] as const;
 
-export function visibleMcpTools(options: McpOptions = {}): typeof MCP_TOOLS {
+// ---------------------------------------------------------------------------
+// Phase B-1 统一 Scope 过滤（四点一致：tools/list、发现、执行期硬拦截、Skill）
+// ---------------------------------------------------------------------------
+
+function scopeOf(options: McpOptions): TokenScope | undefined {
+  return authContextScope(options.authContext);
+}
+
+function scopeDeniedResult(reason?: string): CallToolResult {
+  return jsonResult({ error_code: 'SCOPE_DENIED', error: reason ?? '超出 Token Scope 的访问被拒绝', decision: 'deny' }, true);
+}
+
+type ScopeService = RegisteredService & { node?: string; gateway_url?: string };
+
+function isLocalGatewayUrl(agentUrl: string, url: string | undefined): boolean {
+  if (!url) return false;
+  return url.replace(/\/+$/, '') === agentUrl.replace(/\/+$/, '');
+}
+
+/**
+ * 内部回环调用的转发头（§3.4 跨节点调用 + §7 下游预留头）：
+ * - 同机回环（targetUrl === agentUrl）复用同一个 Bearer Token，防止 strict 模式被 401 拦掉；
+ * - 远端节点绝不透传本机 dms_/dmt_ 原文，只透传 X-DreamMate-Trace-Id 与只读审计头。
+ */
+function authOutboundHeaders(agentUrl: string, targetUrl: string | undefined, options: McpOptions): Record<string, string> {
+  const context = options.authContext;
+  if (!context) return {};
+  const headers: Record<string, string> = {};
+  if (context.traceId) headers['x-dreammate-trace-id'] = context.traceId;
+  const claims = context.record?.claims;
+  if (claims?.sessionId) headers['x-dreammate-caller-session'] = claims.sessionId;
+  if (claims?.roleId) headers['x-dreammate-caller-role'] = claims.roleId;
+  if (isLocalGatewayUrl(agentUrl, targetUrl ?? agentUrl) && context.token) {
+    headers.authorization = `Bearer ${context.token}`;
+  }
+  return headers;
+}
+
+function catalogueSummary(raw: unknown, node: string): (SkillSummary & { node: string }) | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const source = raw as Record<string, unknown>;
+  if (typeof source.id !== 'string' || !source.id || typeof source.source_id !== 'string'
+    || typeof source.name !== 'string' || typeof source.description !== 'string' || typeof source.revision !== 'string') {
+    return null;
+  }
+  const summary: SkillSummary & { node: string } = {
+    id: source.id, source_id: source.source_id, name: source.name,
+    description: source.description, revision: source.revision, node,
+  };
+  if (typeof source.compatibility === 'string') summary.compatibility = source.compatibility;
+  if (source.scope === 'user' || source.scope === 'system' || source.scope === 'project') summary.scope = source.scope;
+  if (source.visibilityScope === 'project' || source.visibilityScope === 'shared' || source.visibilityScope === 'global') {
+    summary.visibilityScope = source.visibilityScope;
+  }
+  if (typeof source.project_root === 'string') summary.project_root = source.project_root;
+  if (Array.isArray(source.tags)) summary.tags = source.tags.filter((tag): tag is string => typeof tag === 'string');
+  return summary;
+}
+
+/**
+ * Phase B-1：带鉴权头的技能目录扫描。原 scanSkillCatalog 不接受 headers，
+ * 这里在 authContext 存在时按同样的分页/校验语义附上回环 Bearer 与 trace 头。
+ */
+async function scanSkillCatalogAuthorized(
+  agentUrl: string, url: string, node: string, options: McpOptions,
+): Promise<{ scan: SkillCatalogScan; skills: (SkillSummary & { node: string })[] }> {
+  const scan: SkillCatalogScan = { node, url, status: 'ok', checked_at: new Date().toISOString() };
+  const skills: (SkillSummary & { node: string })[] = [];
+  let offset = 0;
+  try {
+    for (let page = 0; page < 5; page += 1) {
+      const res = await fetch(`${url}/skills?limit=200&offset=${offset}`, {
+        signal: AbortSignal.timeout(10000), redirect: 'error',
+        headers: authOutboundHeaders(agentUrl, url, options),
+      });
+      scan.http_status = res.status;
+      if (!res.ok) {
+        await res.body?.cancel();
+        scan.status = res.status === 404 && skills.length === 0 ? 'unsupported' : 'http_error';
+        return { scan, skills };
+      }
+      const data = await res.json() as { skills?: unknown; has_more?: unknown; next_offset?: unknown; diagnostics?: unknown };
+      if (!Array.isArray(data.skills)) throw new SyntaxError('Invalid skill catalog');
+      for (const raw of data.skills) {
+        const summary = catalogueSummary(raw, node);
+        if (summary) skills.push(summary);
+      }
+      if (Array.isArray(data.diagnostics) && data.diagnostics.length) scan.diagnostics_count = data.diagnostics.length;
+      if (!data.has_more) return { scan, skills };
+      if (typeof data.next_offset !== 'number' || !Number.isSafeInteger(data.next_offset) || data.next_offset <= offset) {
+        throw new SyntaxError('Invalid skill catalog cursor');
+      }
+      offset = data.next_offset;
+    }
+    scan.catalog_truncated = true;
+  } catch (error) {
+    scan.status = error instanceof Error && ['AbortError', 'TimeoutError'].includes(error.name) ? 'timeout'
+      : error instanceof SyntaxError ? 'invalid_response' : 'unreachable';
+    scan.error = error instanceof Error ? error.message : String(error);
+  }
+  return { scan, skills };
+}
+
+function serviceNodeForScope(service: ScopeService, agentUrl: string): string {
+  return isLocalGatewayUrl(agentUrl, service.gateway_url) ? 'localhost' : (service.node ?? 'localhost');
+}
+
+/** 按 Scope 裁剪单个发现结果：服务白/黑名单 + allowedNodes + 方法级可见性（readOnly fail-closed）。 */
+function pruneServiceForScope<T extends ScopeService>(service: T, scope: TokenScope, agentUrl: string): T | undefined {
+  const node = serviceNodeForScope(service, agentUrl);
+  if (!evaluateServiceAccess({ scope, serviceId: service.id, node, action: 'list' }).allow) return undefined;
+  const methodAllowed = (name: string, descriptor: unknown): boolean => evaluateMethodInvoke({
+    scope, serviceId: service.id, method: name, node, methodReadOnly: isMethodDescriptorReadOnly(descriptor),
+  }).allow;
+  const methods: Record<string, MethodDescriptor> = {};
+  for (const [name, descriptor] of Object.entries(service.methods ?? {})) {
+    if (methodAllowed(name, descriptor)) methods[name] = descriptor;
+  }
+  const capabilities = (service.capabilities ?? []).filter(name => methodAllowed(name, service.methods?.[name]));
+  return { ...service, methods, ...(service.capabilities !== undefined ? { capabilities } : {}) };
+}
+
+function filterServicesForScope<T extends ScopeService>(services: readonly T[], scope: TokenScope, agentUrl: string): T[] {
+  const out: T[] = [];
+  for (const service of services) {
+    const pruned = pruneServiceForScope(service, scope, agentUrl);
+    if (pruned) out.push(pruned);
+  }
+  return out;
+}
+
+/** 发现结果里的本地节点别名（用于 allowedNodes 默认 ["localhost"] 的本地判定）。 */
+function localScanNodeNames(scans: readonly { node?: string; url?: string }[] | undefined, agentUrl: string): Set<string> {
+  const names = new Set<string>();
+  for (const scan of scans ?? []) {
+    if (typeof scan.node === 'string' && isLocalGatewayUrl(agentUrl, scan.url)) names.add(scan.node);
+  }
+  return names;
+}
+
+function skillNodeAllowed(scope: TokenScope, node: string | undefined, localNames: ReadonlySet<string>): boolean {
+  if (evaluateNodeAccess(scope, node).allow) return true;
+  if (node && localNames.has(node) && evaluateNodeAccess(scope, 'localhost').allow) return true;
+  return false;
+}
+
+function nodeRecordAllowed(scope: TokenScope, record: {
+  name?: string | null; node_id?: string | null; dnsName?: string | null; ipv4?: string | null; is_self?: boolean;
+}): boolean {
+  const candidates = [record.name, record.node_id, record.dnsName, record.ipv4]
+    .filter((value): value is string => typeof value === 'string' && value.length > 0);
+  if (candidates.some(candidate => evaluateNodeAccess(scope, candidate).allow)) return true;
+  if (record.is_self === true && evaluateNodeAccess(scope, 'localhost').allow) return true;
+  return false;
+}
+
+function structurallyVisibleMcpTools(options: McpOptions = {}): typeof MCP_TOOLS {
   const hidden = options.exposeAccessControl === false ? new Set<string>(LOCAL_ONLY_MCP_TOOLS) : new Set<string>();
   const allow = options.allowedTools ? new Set(options.allowedTools) : undefined;
   return MCP_TOOLS.filter(tool => !hidden.has(tool.name) && (!allow || allow.has(tool.name)));
+}
+
+export function visibleMcpTools(options: McpOptions = {}): typeof MCP_TOOLS {
+  const base = structurallyVisibleMcpTools(options);
+  const scope = scopeOf(options);
+  const context = options.authContext;
+  if (!context || !scope) return base;
+  return base.filter(tool => evaluateMcpTool({ scope, tool: tool.name, transport: context.transport }).allow);
 }
 
 export function createMcpServer(options: McpOptions = {}): Server {
@@ -605,9 +801,10 @@ async function methodParameterSchema(
     const details = await options.privateMcpSources?.describe(serviceId, method);
     return details?.details.parameters;
   }
-  const targetUrl = await resolveNodeBaseUrl(agentUrl, node, options.nodeDirectory);
+  const targetUrl = await resolveNodeBaseUrl(agentUrl, node, options.nodeDirectory, options);
   const response = await fetch(`${targetUrl}/services/${encodeURIComponent(serviceId)}`, {
     signal: AbortSignal.timeout(5000),
+    headers: authOutboundHeaders(agentUrl, targetUrl, options),
   });
   if (!response.ok) return undefined;
   const service = await response.json() as RegisteredService;
@@ -617,7 +814,7 @@ async function methodParameterSchema(
   const details = await withRequestTimeout(async signal => {
     const methodResponse = await fetch(
       `${targetUrl}/services/${encodeURIComponent(serviceId)}/methods/${encodeURIComponent(method)}`,
-      { signal },
+      { signal, headers: authOutboundHeaders(agentUrl, targetUrl, options) },
     );
     return {
       ok: methodResponse.ok,
@@ -673,8 +870,78 @@ async function callAccessTool(args: Record<string, unknown>, options: McpOptions
   }
 }
 
-/** One request, no listener, registration, identity file or background probe. */
+function toolAuditBase(context: AuthContext | undefined) {
+  const record = context?.record ?? null;
+  return {
+    jti: record?.jti ?? null,
+    tokenType: record?.tokenType ?? null,
+    clientId: record?.claims.clientId ?? null,
+    sessionId: record?.claims.sessionId ?? null,
+    originSessionId: record?.claims.originSessionId ?? null,
+    jobId: record?.claims.jobId ?? null,
+    attemptId: record?.claims.attemptId ?? null,
+    roleId: record?.claims.roleId ?? null,
+    roleLayer: record?.claims.roleLayer ?? null,
+    traceId: context?.traceId ?? null,
+    traceOverrideIgnored: context?.traceOverrideIgnored ?? false,
+    authMode: context?.authMode ?? 'audit',
+    transport: context?.transport ?? 'mcp-stdio',
+  };
+}
+
+/**
+ * Phase B-1：MCP tools/call 的统一入口 —— 先做工具级硬鉴权（evaluateMcpTool），
+ * 每次调用都写一条结构化审计记录（含 jti/attemptId/traceId/decision 等字段）。
+ */
 export async function callDreammateTool(
+  name: string,
+  args: Record<string, unknown> = {},
+  options: McpOptions = {},
+): Promise<CallToolResult> {
+  const started = Date.now();
+  const context = options.authContext;
+  const scope = scopeOf(options);
+  const nodeName = typeof args.node === 'string' && args.node ? args.node : 'localhost';
+  const serviceId = typeof args.service_id === 'string' ? args.service_id : null;
+  const method = typeof args.method === 'string'
+    ? args.method
+    : (typeof args.capability === 'string' ? args.capability : null);
+  const skillId = typeof args.skill_id === 'string'
+    ? args.skill_id
+    : (typeof args.skill === 'string' ? args.skill : null);
+  const emitAudit = (decision: 'allow' | 'deny', denyReason: string | null) => {
+    if (!options.authStore) return;
+    options.authStore.appendAuditEvent({
+      event: 'mcp_tool_call',
+      ...toolAuditBase(context),
+      transport: context?.transport ?? 'mcp-stdio',
+      tool: name,
+      node: nodeName,
+      serviceId,
+      method,
+      skillId,
+      decision,
+      denyReason,
+      latencyMs: Date.now() - started,
+    });
+  };
+  if (scope && context) {
+    const decision = evaluateMcpTool({ scope, tool: name, transport: context.transport });
+    if (!decision.allow) {
+      emitAudit('deny', decision.errorCode ?? 'SCOPE_DENIED');
+      return scopeDeniedResult(decision.reason);
+    }
+  }
+  const result = await callDreammateToolInternal(name, args, options);
+  const deniedCode = result && typeof result === 'object'
+    ? (result.structuredContent as { error_code?: unknown } | undefined)?.error_code
+    : undefined;
+  emitAudit(deniedCode === 'SCOPE_DENIED' ? 'deny' : 'allow', deniedCode === 'SCOPE_DENIED' ? 'SCOPE_DENIED' : null);
+  return result;
+}
+
+/** One request, no listener, registration, identity file or background probe. */
+async function callDreammateToolInternal(
   name: string,
   args: Record<string, unknown> = {},
   options: McpOptions = {},
@@ -682,7 +949,7 @@ export async function callDreammateTool(
   const agentUrl = (options.agentUrl ?? DEFAULT_AGENT_URL).replace(/\/+$/, '');
 
     try {
-      if (!visibleMcpTools(options).some(tool => tool.name === name)) {
+      if (!structurallyVisibleMcpTools(options).some(tool => tool.name === name)) {
         return jsonResult({ error: `工具不可用: ${name}`, code: 'TOOL_NOT_ALLOWED' }, true);
       }
       if (name === 'dreammate_access') {
@@ -699,12 +966,23 @@ export async function callDreammateTool(
         const searchArgs = { ...args, limit: args.limit ?? 15, max_chars: args.max_chars ?? 12000 };
         parsePageOptions(searchArgs);
         const found = await discoverSkills(agentUrl, (args.node as string | undefined) ?? 'all', options);
+        const scope = scopeOf(options);
+        // 四点一致：搜索只能看到通过 Skill 硬边界的命中结果（hintSkillIds 只做排序加权）。
+        const localNames = localScanNodeNames(found.evidence.scans, agentUrl);
+        const allowedSkills = scope
+          ? found.skills.filter(skill => skillNodeAllowed(scope, skill.node, localNames)
+            && evaluateSkillAccess({ scope, skill, action: 'search' }).allow)
+          : found.skills;
         const embeddingProviders = discoverEmbeddingProviders(found.services, options.embeddingModel ?? process.env.DREAMMATE_EMBEDDING_MODEL);
-        const result = await searchSkills(found.skills, searchArgs, { ...options, embeddingProviders, responseBase: {
+        const result = await searchSkills(allowedSkills, searchArgs, { ...options, embeddingProviders, responseBase: {
           ...boundedEvidence(found.evidence, searchArgs),
           provider_discovery_partial: found.providerDiscoveryPartial,
           ...(found.allFailed ? { error: '未能读取任何节点的技能目录；请核对网关连通性和技能目录接口版本' } : {}),
         } });
+        if (scope?.skillScope?.hintSkillIds?.length && Array.isArray(result.results)) {
+          result.results = applySkillHints(result.results as { id?: string }[], scope.skillScope.hintSkillIds,
+            skill => String(skill.id ?? ''));
+        }
         return jsonResult(result, found.allFailed);
       }
 
@@ -723,12 +1001,21 @@ export async function callDreammateTool(
           || resource.startsWith('/') || resource.includes('\\') || resource.includes('\0') || resource.split('/').some(part => part === '..' || part === '.' || part === '')
           || /^[A-Za-z]:/.test(resource))) return jsonResult({ error: 'resource 必须是技能包内的相对文件路径' }, true);
         const node = args.node as string | undefined;
-        const target = await resolveNodeBaseUrl(agentUrl, node, options.nodeDirectory);
+        const target = await resolveNodeBaseUrl(agentUrl, node, options.nodeDirectory, options);
+        const readScope = scopeOf(options);
+        if (readScope) {
+          // 直接传 skill_id + revision 不能绕过 search_skills：先查目录元数据做 evaluateSkillAccess 硬边界校验。
+          const catalog = await discoverSkills(agentUrl, node ?? 'localhost', options);
+          const meta = catalog.skills.find(skill => skill.id === skillId);
+          if (!meta) return scopeDeniedResult('无法确认该 Skill 的可见域，按 fail-closed 拒绝');
+          const decision = evaluateSkillAccess({ scope: readScope, skill: meta, action: 'read' });
+          if (!decision.allow) return scopeDeniedResult(decision.reason);
+        }
         const url = new URL(`${target}/skills/${encodeURIComponent(skillId)}`);
         url.searchParams.set('revision', revision);
         if (typeof resource === 'string') url.searchParams.set('resource', resource);
         const response = await withRequestTimeout(async signal => {
-          const res = await fetch(url, { signal, redirect: 'error' });
+          const res = await fetch(url, { signal, redirect: 'error', headers: authOutboundHeaders(agentUrl, target, options) });
           return { status: res.status, ok: res.ok, data: await res.json() as Record<string, unknown> };
         }, 5000);
         if (!response.ok) return jsonResult({ ...response.data, http_status: response.status,
@@ -746,15 +1033,17 @@ export async function callDreammateTool(
       if (name === 'dreammate_list_nodes') {
         const onlineOnly = args.online_only !== false;
         const keyword = (args.keyword as string | undefined)?.toLowerCase().trim();
+        const listScope = scopeOf(options);
 
         if (options.nodeDirectory) {
           const directory = options.nodeDirectory;
-          const nodes = directory.nodes.filter(n => !keyword || [n.node_id, n.name, n.type]
+          let nodes = directory.nodes.filter(n => !keyword || [n.node_id, n.name, n.type]
             .some(v => v.toLowerCase().includes(keyword))).map(n => ({
               ...n, gateway_url: n.agent_url, online: null, network_online: null,
               network_checked_at: null, gateway_reachable: null, gateway_checked_at: null,
               service_health: 'unknown',
             }));
+          if (listScope) nodes = nodes.filter(n => nodeRecordAllowed(listScope, n));
           return jsonResult({ source: 'imported', exported_at: directory.exported_at,
             imported_at: directory.imported_at ?? null, default_node: directory.default_node,
             live_status: false, online_filter_applied: false, total_matched: nodes.length, nodes });
@@ -762,7 +1051,10 @@ export async function callDreammateTool(
 
         let res: Response;
         try {
-          res = await fetch(`${agentUrl}/nodes`, { signal: AbortSignal.timeout(3000) });
+          res = await fetch(`${agentUrl}/nodes`, {
+            signal: AbortSignal.timeout(3000),
+            headers: authOutboundHeaders(agentUrl, agentUrl, options),
+          });
         } catch {
           return {
             content: [
@@ -784,6 +1076,7 @@ export async function callDreammateTool(
 
         const data = (await res.json()) as { node: string; nodes: NetworkNode[] };
         let nodes = data.nodes ?? [];
+        if (listScope) nodes = nodes.filter(n => nodeRecordAllowed(listScope, n));
 
         if (onlineOnly) {
           nodes = nodes.filter((n) => n.online);
@@ -819,7 +1112,10 @@ export async function callDreammateTool(
                         if (!reachable) reason = 'unexpected_health_response';
                         if (reachable && health.device_info === DEVICE_INFO_PROTOCOL) {
                           try {
-                            const result = await fetch(`${url}/device`, { signal: AbortSignal.timeout(1500), redirect: 'error' });
+                            const result = await fetch(`${url}/device`, {
+                              signal: AbortSignal.timeout(1500), redirect: 'error',
+                              headers: authOutboundHeaders(agentUrl, url, options),
+                            });
                             if (!result.ok) { await result.body?.cancel(); throw new Error(); }
                             device = parseDeviceInfo(await result.json(), n.node_id);
                           } catch { diagnostics.push('device_info_unavailable'); }
@@ -855,8 +1151,10 @@ export async function callDreammateTool(
         parsePageOptions(searchArgs);
         const node = (args.node as string | undefined) ?? 'all';
         const found = await discoverServices(agentUrl, node, options);
-        const embeddingProviders = discoverEmbeddingProviders(found.services, options.embeddingModel ?? process.env.DREAMMATE_EMBEDDING_MODEL);
-        const result = await searchTools(found.services, searchArgs, { ...options, embeddingProviders, responseBase: {
+        const searchScope = scopeOf(options);
+        const scopedServices = searchScope ? filterServicesForScope(found.services, searchScope, agentUrl) : found.services;
+        const embeddingProviders = discoverEmbeddingProviders(scopedServices, options.embeddingModel ?? process.env.DREAMMATE_EMBEDDING_MODEL);
+        const result = await searchTools(scopedServices, searchArgs, { ...options, embeddingProviders, responseBase: {
           ...boundedEvidence(found.evidence, searchArgs),
           ...(found.allFailed ? { error: '无法连接到任何可查询节点，不能据此判断工具不存在' } : {}),
         } });
@@ -869,8 +1167,10 @@ export async function callDreammateTool(
         const keyword = typeof args.keyword === 'string' ? args.keyword.toLowerCase().trim() : '';
         const kind = args.kind as string | undefined;
         const found = await discoverServices(agentUrl, node, options);
+        const listScope = scopeOf(options);
+        const scopedServices = listScope ? filterServicesForScope(found.services, listScope, agentUrl) : found.services;
         const matches = (value: unknown) => typeof value === 'string' && value.toLowerCase().includes(keyword);
-        const services = found.services.filter(s => (args.include_disabled === true || s.metadata?.enabled !== false)
+        const services = scopedServices.filter(s => (args.include_disabled === true || s.metadata?.enabled !== false)
           && (!kind || s.kind === kind));
         const summary = services.flatMap(s => {
           const skillsMap = extractSkillsMap(s);
@@ -925,6 +1225,14 @@ export async function callDreammateTool(
 
         if (!method && !skill) parsePageOptions(args, { limit: 10 });
 
+        const inspectScope = scopeOf(options);
+        const inspectNode = node === undefined || node === 'localhost' || node === '127.0.0.1'
+          ? 'localhost' : (node === '@client' ? undefined : node);
+        if (inspectScope) {
+          const serviceDecision = evaluateServiceAccess({ scope: inspectScope, serviceId, node: inspectNode, action: 'list' });
+          if (!serviceDecision.allow) return scopeDeniedResult(serviceDecision.reason);
+        }
+
         const privateSource = node === '@client' ? options.privateMcpSources : undefined;
         let service: RegisteredService;
         let targetUrl = '';
@@ -933,10 +1241,13 @@ export async function callDreammateTool(
           if (!found) return jsonResult({ node, service_id: serviceId, error: '当前私有 MCP 配置中没有此服务' }, true);
           service = found;
         } else {
-          targetUrl = await resolveNodeBaseUrl(agentUrl, node, options.nodeDirectory);
+          targetUrl = await resolveNodeBaseUrl(agentUrl, node, options.nodeDirectory, options);
           let res: Response;
           try {
-            res = await fetch(`${targetUrl}/services/${encodeURIComponent(serviceId)}`, { signal: AbortSignal.timeout(5000) });
+            res = await fetch(`${targetUrl}/services/${encodeURIComponent(serviceId)}`, {
+              signal: AbortSignal.timeout(5000),
+              headers: authOutboundHeaders(agentUrl, targetUrl, options),
+            });
           } catch {
             return {
               content: [{ type: 'text', text: `无法连接到目标节点 (${targetUrl})。` }],
@@ -960,9 +1271,25 @@ export async function callDreammateTool(
           service = (await res.json()) as RegisteredService;
         }
         const skillsMap = extractSkillsMap(service);
+        if (inspectScope) {
+          if (method) {
+            const methodDecision = evaluateMethodInvoke({
+              scope: inspectScope, serviceId, method, node: inspectNode,
+              methodReadOnly: isMethodDescriptorReadOnly(service.methods?.[method]),
+            });
+            if (!methodDecision.allow) return scopeDeniedResult(methodDecision.reason);
+          }
+        }
 
         if (skill) {
           const skillDef = skillsMap[skill];
+          if (inspectScope) {
+            const skillDecision = evaluateSkillAccess({
+              scope: inspectScope, action: 'read',
+              skill: { ...(skillDef && typeof skillDef === 'object' ? skillDef as Record<string, unknown> : {}), skillId: skill, id: skill } as never,
+            });
+            if (!skillDecision.allow) return scopeDeniedResult(skillDecision.reason);
+          }
           return {
             content: [
               {
@@ -995,7 +1322,10 @@ export async function callDreammateTool(
             resolvedMethod = details.method;
           } else if (service.metadata?.mcp_source) {
             const details = await withRequestTimeout(async signal => {
-              const response = await fetch(`${targetUrl}/services/${encodeURIComponent(serviceId)}/methods/${encodeURIComponent(method)}`, { signal });
+              const response = await fetch(`${targetUrl}/services/${encodeURIComponent(serviceId)}/methods/${encodeURIComponent(method)}`, {
+                signal,
+                headers: authOutboundHeaders(agentUrl, targetUrl, options),
+              });
               return { ok: response.ok, status: response.status, data: await response.json() };
             }, 35000);
             if (details.ok) {
@@ -1039,7 +1369,13 @@ export async function callDreammateTool(
           };
         }
 
-        const directory = methodNames(service).map(methodName => ({
+        const listedMethods = inspectScope
+          ? methodNames(service).filter(methodName => evaluateMethodInvoke({
+            scope: inspectScope, serviceId, method: methodName, node: inspectNode,
+            methodReadOnly: isMethodDescriptorReadOnly(service.methods?.[methodName]),
+          }).allow)
+          : methodNames(service);
+        const directory = listedMethods.map(methodName => ({
           method: methodName,
           description: shortText(service.methods?.[methodName]?.description),
           declared: Boolean(service.methods?.[methodName]),
@@ -1074,6 +1410,30 @@ export async function callDreammateTool(
             isError: true,
           };
         }
+        const invokeScope = scopeOf(options);
+        if (invokeScope) {
+          const invokeNode = node === '@client' ? undefined
+            : (node === undefined || node === 'localhost' || node === '127.0.0.1' ? 'localhost' : node);
+          let descriptor: RegisteredService | undefined;
+          if (node === '@client') descriptor = options.privateMcpSources?.get(serviceId);
+          else {
+            try {
+              const infoUrl = await resolveNodeBaseUrl(agentUrl, node, options.nodeDirectory, options);
+              const infoRes = await fetch(`${infoUrl}/services/${encodeURIComponent(serviceId)}`, {
+                signal: AbortSignal.timeout(5000), headers: authOutboundHeaders(agentUrl, infoUrl, options),
+              });
+              if (infoRes.ok) descriptor = await infoRes.json() as RegisteredService;
+              else await infoRes.body?.cancel();
+            } catch { /* 描述读取失败时按 fail-closed 的 evaluateMethodInvoke 判定继续 */ }
+          }
+          const serviceDecision = evaluateServiceAccess({ scope: invokeScope, serviceId, node: invokeNode, action: 'invoke' });
+          if (!serviceDecision.allow) return scopeDeniedResult(serviceDecision.reason);
+          const methodDecision = evaluateMethodInvoke({
+            scope: invokeScope, serviceId, method, node: invokeNode,
+            methodReadOnly: isMethodDescriptorReadOnly(descriptor?.methods?.[method]),
+          });
+          if (!methodDecision.allow) return scopeDeniedResult(methodDecision.reason);
+        }
         if (supplied && typeof supplied === 'object' && !Array.isArray(supplied)) {
           params = await typedInvokeParams(agentUrl, node, serviceId, method, params, options);
         }
@@ -1091,12 +1451,12 @@ export async function callDreammateTool(
           return jsonResult({ ...context, error: result.data, retryable: false }, true);
         }
 
-        const targetUrl = await resolveNodeBaseUrl(agentUrl, node, options.nodeDirectory);
+        const targetUrl = await resolveNodeBaseUrl(agentUrl, node, options.nodeDirectory, options);
         let res: Response;
         try {
           res = await fetch(`${targetUrl}/services/${encodeURIComponent(serviceId)}/invoke`, {
             method: 'POST',
-            headers: { 'content-type': 'application/json' },
+            headers: { 'content-type': 'application/json', ...authOutboundHeaders(agentUrl, targetUrl, options) },
             body: JSON.stringify({ method, capability: method, params }),
             signal: AbortSignal.timeout(130000),
           });
@@ -1128,6 +1488,9 @@ export async function callDreammateTool(
             _meta: { ...mcp.data._meta, dreammate: context } };
         }
         if (!res.ok) {
+          const upstreamCode = parsed && typeof parsed === 'object'
+            ? (parsed as { error_code?: unknown }).error_code : undefined;
+          if (upstreamCode === 'SCOPE_DENIED') return scopeDeniedResult((parsed as { error?: string }).error);
           return jsonResult({ ...context, error: parsed, retryable: false }, true);
         }
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
@@ -1150,12 +1513,36 @@ export async function callDreammateTool(
           };
         }
 
-        const targetUrl = await resolveNodeBaseUrl(agentUrl, node, options.nodeDirectory);
+        const targetUrl = await resolveNodeBaseUrl(agentUrl, node, options.nodeDirectory, options);
+        const downloadScope = scopeOf(options);
+        if (downloadScope) {
+          const downloadNode = node === undefined || node === 'localhost' || node === '127.0.0.1' ? 'localhost' : node;
+          const serviceDecision = evaluateServiceAccess({ scope: downloadScope, serviceId, node: downloadNode, action: 'download' });
+          if (!serviceDecision.allow) return scopeDeniedResult(serviceDecision.reason);
+          let serviceInfo: RegisteredService | undefined;
+          try {
+            const infoRes = await fetch(`${targetUrl}/services/${encodeURIComponent(serviceId)}`, {
+              signal: AbortSignal.timeout(5000), headers: authOutboundHeaders(agentUrl, targetUrl, options),
+            });
+            if (infoRes.ok) serviceInfo = await infoRes.json() as RegisteredService;
+            else await infoRes.body?.cancel();
+          } catch { /* 元数据不可得时下面按 fail-closed 校验 */ }
+          const skillDef = serviceInfo ? extractSkillsMap(serviceInfo)[skill] : undefined;
+          const skillDecision = evaluateSkillAccess({
+            scope: downloadScope,
+            skill: {
+              ...(skillDef && typeof skillDef === 'object' ? skillDef as Record<string, unknown> : {}),
+              skillId: skill, id: skill,
+            },
+            action: 'download',
+          });
+          if (!skillDecision.allow) return scopeDeniedResult(skillDecision.reason);
+        }
         let res: Response;
         try {
           res = await fetch(
             `${targetUrl}/services/${encodeURIComponent(serviceId)}/skills/${encodeURIComponent(skill)}/archive`,
-            { signal: AbortSignal.timeout(30000) },
+            { signal: AbortSignal.timeout(30000), headers: authOutboundHeaders(agentUrl, targetUrl, options) },
           );
         } catch (err: unknown) {
           return {
@@ -1273,12 +1660,23 @@ export async function callDreammateTool(
           };
         }
 
-        const targetUrl = await resolveNodeBaseUrl(agentUrl, node, options.nodeDirectory);
+        const targetUrl = await resolveNodeBaseUrl(agentUrl, node, options.nodeDirectory, options);
+        const manageScope = scopeOf(options);
+        if (manageScope) {
+          const manageNode = node === undefined || node === 'localhost' || node === '127.0.0.1' ? 'localhost' : node;
+          const decision = evaluateServiceAccess({
+            scope: manageScope, serviceId, node: manageNode,
+            action: action === 'status' ? 'list' : action,
+          });
+          if (!decision.allow) return scopeDeniedResult(decision.reason);
+        }
 
         if (action === 'status') {
           let res: Response;
           try {
-            res = await fetch(`${targetUrl}/services/${encodeURIComponent(serviceId)}`, { signal: AbortSignal.timeout(5000) });
+            res = await fetch(`${targetUrl}/services/${encodeURIComponent(serviceId)}`, {
+              signal: AbortSignal.timeout(5000), headers: authOutboundHeaders(agentUrl, targetUrl, options),
+            });
           } catch {
             return {
               content: [{ type: 'text', text: `无法连接到节点 (${targetUrl})。` }],
@@ -1323,6 +1721,7 @@ export async function callDreammateTool(
             res = await fetch(`${targetUrl}/services/${encodeURIComponent(serviceId)}/start`, {
               method: 'POST',
               signal: AbortSignal.timeout(15000),
+              headers: authOutboundHeaders(agentUrl, targetUrl, options),
             });
           } catch (err: unknown) {
             return {
@@ -1352,6 +1751,7 @@ export async function callDreammateTool(
             res = await fetch(`${targetUrl}/services/${encodeURIComponent(serviceId)}/stop`, {
               method: 'POST',
               signal: AbortSignal.timeout(15000),
+              headers: authOutboundHeaders(agentUrl, targetUrl, options),
             });
           } catch (err: unknown) {
             return {

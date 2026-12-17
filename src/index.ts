@@ -18,7 +18,7 @@ export {
   type RegistryOptions,
   type MethodDescriptor,
 } from './registry.js';
-export { createAgent, serveAgent, NODE_AGENT_PORT, type AgentOptions } from './server.js';
+export { createAgent, createServer, getAgentAuthStore, serveAgent, NODE_AGENT_PORT, type AgentOptions } from './server.js';
 export { McpSourceError, McpSourceManager, type McpSourceManagerOptions,
   type McpSourceStatus, type McpSourceImportResult } from './mcp-sources.js';
 export { parseMcpSourceConfig, parseMcpSharing, type McpSourceConfig, type McpSharing } from './mcp-source-config.js';
@@ -51,6 +51,7 @@ export {
 export * from './auth-types.js';
 export * from './auth-store.js';
 export * from './auth-policy.js';
+export { DEFAULT_AGENT_DENIED_METHODS } from './auth-policy.js';
 export {
   decidePublicAccess,
   readAccessState,

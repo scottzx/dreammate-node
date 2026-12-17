@@ -11,6 +11,8 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { createMcpServer, visibleMcpTools, type McpOptions } from './mcp.js';
 import { loadPrivateMcpSources, type PrivateMcpSources } from './mcp-client-sources.js';
 import { resolveRequestOrigin } from './request-origin.js';
+import type { AuthContext } from './auth-policy.js';
+import type { AuthStore } from './auth-store.js';
 
 const MAX_BODY_BYTES = 10 * 1024 * 1024;
 export const MCP_HTTP_PATH = '/mcp';
@@ -43,20 +45,35 @@ export interface McpHttpEndpoint {
  */
 export interface McpHttpHandlerOptions {
   /** Tool options, resolved per request when they depend on the actual bound port. */
-  mcpOptions: McpOptions | (() => McpOptions);
+  mcpOptions: McpOptions | (() => McpOptions) | ((req: IncomingMessage) => McpOptions | Promise<McpOptions>);
   /** When set, callers must present this exact Bearer token. */
   apiKey?: string;
   /** Exact Host header values accepted by the SDK's DNS-rebinding guard. */
   allowedHosts: readonly string[] | (() => readonly string[]);
   /** Reject callers that are not direct loopback peers (no forwarded headers). */
   loopbackOnly?: boolean;
+  /**
+   * Phase B-1: 按请求解析出来的统一鉴权上下文（:36908 中间件产出）。
+   * 注入后 tools/list 按 evaluateMcpTool 裁剪、tools/call 走 Scope 硬鉴权与审计。
+   */
+  authContext?: AuthContext | ((req: IncomingMessage) => AuthContext | undefined | Promise<AuthContext | undefined>);
+  /** Phase B-1: 审计落盘（透传给 mcp.ts 的 callDreammateTool）。 */
+  authStore?: AuthStore;
 }
 
 export function createMcpHttpHandler(input: McpHttpHandlerOptions): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
-  const resolveOptions: () => McpOptions = typeof input.mcpOptions === 'function' ? input.mcpOptions : () => input.mcpOptions as McpOptions;
   const resolveHosts: () => readonly string[] = typeof input.allowedHosts === 'function' ? input.allowedHosts : () => input.allowedHosts as readonly string[];
   const { apiKey, loopbackOnly } = input;
-  return (req, res) => handle(req, res, resolveOptions(), apiKey, resolveHosts(), loopbackOnly === true);
+  return async (req, res) => {
+    const base: McpOptions = typeof input.mcpOptions === 'function'
+      ? await (input.mcpOptions as (req: IncomingMessage) => McpOptions | Promise<McpOptions>)(req)
+      : input.mcpOptions;
+    const context = typeof input.authContext === 'function' ? await input.authContext(req) : input.authContext;
+    const options: McpOptions = (context || input.authStore)
+      ? { ...base, ...(context ? { authContext: context } : {}), ...(input.authStore ? { authStore: input.authStore } : {}) }
+      : base;
+    return handle(req, res, options, apiKey, resolveHosts(), loopbackOnly === true);
+  };
 }
 
 function loopbackHost(host: string | undefined): string {

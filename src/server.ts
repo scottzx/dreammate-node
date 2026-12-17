@@ -24,6 +24,26 @@ import { registeredSkillProvider, requiresLocalMethod, SkillProviderError } from
 import { deviceInfo, DEVICE_INFO_PROTOCOL } from './device-info.js';
 import { parseTrustedProxyIps, resolveRequestOrigin, type RequestOrigin } from './request-origin.js';
 import { accessStatePath, decidePublicAccess, readAccessState, verifyToken } from './access-control.js';
+import { AuthStore } from './auth-store.js';
+import {
+  evaluateMethodInvoke,
+  evaluateNodeAccess,
+  evaluateServiceAccess,
+  evaluateSkillAccess,
+  generateTraceId,
+  isMethodDescriptorReadOnly,
+  resolveTraceId,
+  type AuthContext,
+  type SkillAccessTarget,
+} from './auth-policy.js';
+import {
+  isValidTraceId,
+  type AuthErrorCode,
+  type AuthMode,
+  type AuditDecision,
+  type AuditEventInput,
+  type TokenScope,
+} from './auth-types.js';
 
 /** 固定端口。改它等于让全网的探测方同时失明。 */
 export const NODE_AGENT_PORT: number = DEFAULT_PORTS['node-agent'];
@@ -59,6 +79,12 @@ export interface AgentOptions {
     /** 只暴露这些工具名；本机管理工具始终排除。 */
     allowedTools?: readonly string[];
   };
+  /** Phase B-1: 注入的 AuthStore（测试隔离）；传入即启用数据面 Token 鉴权。 */
+  authStore?: AuthStore;
+  /** Phase B-1: 认证根目录（默认 ~/.1agents/auth）；传入即启用数据面 Token 鉴权。 */
+  authDir?: string;
+  /** Phase B-1: 显式开启数据面 Token 鉴权（daemon 用）。默认 false，旧单测不受宿主机状态影响。 */
+  enforceTokenAuth?: boolean;
 }
 
 const json = (res: http.ServerResponse, status: number, body: unknown): void => {
@@ -69,6 +95,26 @@ const json = (res: http.ServerResponse, status: number, body: unknown): void => 
   });
   res.end(payload);
 };
+
+/** Phase B-1 401：统一带 WWW-Authenticate: Bearer 与 Cache-Control: no-store；/mcp 走 JSON-RPC error.data.code。 */
+function sendAuthError(res: http.ServerResponse, errorCode: AuthErrorCode, message: string, isMcp: boolean): void {
+  res.setHeader('www-authenticate', 'Bearer');
+  res.setHeader('cache-control', 'no-store');
+  if (isMcp) {
+    const payload = JSON.stringify({
+      jsonrpc: '2.0',
+      id: null,
+      error_code: errorCode,
+      error: { code: -32001, message: `${errorCode}: ${message}`, data: { code: errorCode, error_code: errorCode } },
+    });
+    res.writeHead(401, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(payload) });
+    res.end(payload);
+    return;
+  }
+  const payload = JSON.stringify({ error_code: errorCode, error: message });
+  res.writeHead(401, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(payload) });
+  res.end(payload);
+}
 
 const gzipAsync = promisify(gzip);
 /** Large vectors and skill catalogs negotiate compression with the same JSON schema. */
@@ -405,17 +451,78 @@ async function executeViaCli(
   });
 }
 
+/** §7 预留：转发到下游 HTTP 服务时注入的只读审计头（绝不转发调用方原始 Authorization）。 */
+interface DownstreamAuditHeaders {
+  traceId?: string | null;
+  sessionId?: string | null;
+  roleId?: string | null;
+}
+
+function downstreamAuditHeaders(context: AuthContext | undefined): DownstreamAuditHeaders {
+  if (!context) return {};
+  return {
+    traceId: context.traceId,
+    sessionId: context.record?.claims.sessionId ?? null,
+    roleId: context.record?.claims.roleId ?? null,
+  };
+}
+
+/** AuthContext → 审计事件通用字段（jti / attemptId / traceId / traceOverrideIgnored 等全量）。 */
+function authAuditFields(context: AuthContext | null | undefined): AuditEventInput {
+  const record = context?.record ?? null;
+  return {
+    jti: record?.jti ?? null,
+    tokenType: record?.tokenType ?? null,
+    clientId: record?.claims.clientId ?? null,
+    sessionId: record?.claims.sessionId ?? null,
+    originSessionId: record?.claims.originSessionId ?? null,
+    jobId: record?.claims.jobId ?? null,
+    attemptId: record?.claims.attemptId ?? null,
+    roleId: record?.claims.roleId ?? null,
+    roleLayer: record?.claims.roleLayer ?? null,
+    traceId: context?.traceId ?? null,
+    traceOverrideIgnored: context?.traceOverrideIgnored ?? false,
+    authMode: context?.authMode ?? 'audit',
+    transport: context?.transport ?? 'http',
+  };
+}
+
+/** 按 Scope 裁剪数据面服务/方法列表（readOnly 下只保留可调用方法）。 */
+function scopeFilterService<T extends { id: string; methods?: Record<string, MethodDescriptor>; capabilities?: string[] }>(
+  service: T,
+  scope: TokenScope,
+): T | undefined {
+  if (!evaluateServiceAccess({ scope, serviceId: service.id, node: 'localhost', action: 'list' }).allow) return undefined;
+  const methods: Record<string, MethodDescriptor> = {};
+  for (const [name, descriptor] of Object.entries(service.methods ?? {})) {
+    if (evaluateMethodInvoke({
+      scope, serviceId: service.id, method: name, node: 'localhost',
+      methodReadOnly: isMethodDescriptorReadOnly(descriptor),
+    }).allow) methods[name] = descriptor;
+  }
+  const capabilities = (service.capabilities ?? []).filter(name => evaluateMethodInvoke({
+    scope, serviceId: service.id, method: name, node: 'localhost',
+    methodReadOnly: isMethodDescriptorReadOnly(service.methods?.[name]),
+  }).allow);
+  return { ...service, methods, ...(service.capabilities !== undefined ? { capabilities } : {}) };
+}
+
 async function executeViaHttp(
   port: number,
   payload: unknown,
   timeoutMs = 15_000,
+  auditHeaders?: DownstreamAuditHeaders,
 ): Promise<ExecutionResult> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
+    const forwardHeaders: Record<string, string> = { 'content-type': 'application/json' };
+    if (auditHeaders?.traceId) forwardHeaders['x-dreammate-trace-id'] = auditHeaders.traceId;
+    if (auditHeaders?.sessionId) forwardHeaders['x-dreammate-caller-session'] = auditHeaders.sessionId;
+    if (auditHeaders?.roleId) forwardHeaders['x-dreammate-caller-role'] = auditHeaders.roleId;
     const forwardRes = await fetch(`http://127.0.0.1:${port}/invoke`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: forwardHeaders,
       body: JSON.stringify(payload),
       signal: controller.signal,
     });
@@ -446,6 +553,7 @@ async function executeViaHttp(
 async function executeService(
   service: RegisteredService,
   payload: { method: string; capability?: string; params?: unknown },
+  auditHeaders?: DownstreamAuditHeaders,
 ): Promise<ExecutionResult> {
   const mode = service.execution ?? (service.command ? 'hybrid' : 'http');
   const advertisedTimeout = service.metadata?.invoke_timeout_ms;
@@ -466,7 +574,7 @@ async function executeService(
         data: { error: `Service "${service.id}" has execution: 'http' but no port specified` },
       };
     }
-    return executeViaHttp(service.port, payload, httpTimeout);
+    return executeViaHttp(service.port, payload, httpTimeout, auditHeaders);
   }
 
   // 3. execution === 'hybrid': 双模兼容，优先 CLI！
@@ -481,17 +589,26 @@ async function executeService(
     typeof (cliRes.data as any)?.error === 'string' &&
     (cliRes.data as any).error.includes('Failed to spawn CLI');
   if (isSpawnNotFound && service.port && service.liveness !== 'down') {
-    return executeViaHttp(service.port, payload, httpTimeout);
+    return executeViaHttp(service.port, payload, httpTimeout, auditHeaders);
   }
 
   return cliRes;
 }
 
-export function createAgent(options: AgentOptions = {}): { server: http.Server; registry: ServiceRegistry; mcpSources: McpSourceManager } {
+export function createAgent(options: AgentOptions = {}): { server: http.Server; registry: ServiceRegistry; mcpSources: McpSourceManager; authStore?: AuthStore } {
   const registry = options.registry ?? new ServiceRegistry();
   const mcpSources = new McpSourceManager(registry, options.mcpSources);
-  const execute = (service: RegisteredService, payload: { method: string; capability?: string; params?: unknown }): Promise<ExecutionResult> =>
-    mcpSources.owns(service.id) ? mcpSources.invoke(service.id, payload) : executeService(service, payload);
+  // Phase B-1：只有显式传入 authStore/authDir 或 enforceTokenAuth:true 才启用数据面 Token 鉴权，
+  // 旧单测（不传 authDir）不会读用户真实 ~/.1agents/auth，也不受宿主机状态影响。
+  const authEnabled = options.enforceTokenAuth === true
+    || (options.enforceTokenAuth !== false && (options.authStore !== undefined || options.authDir !== undefined));
+  const authStore = authEnabled ? (options.authStore ?? new AuthStore({ authDir: options.authDir })) : undefined;
+  const execute = (
+    service: RegisteredService,
+    payload: { method: string; capability?: string; params?: unknown },
+    auditHeaders?: DownstreamAuditHeaders,
+  ): Promise<ExecutionResult> =>
+    mcpSources.owns(service.id) ? mcpSources.invoke(service.id, payload) : executeService(service, payload, auditHeaders);
   const trustedProxies = options.trustedProxyIps ?? parseTrustedProxyIps(process.env.DREAMMATE_TRUSTED_PROXY_IPS);
   let server: http.Server;
   // Same stateless Streamable HTTP semantics as the standalone 8787 bridge, but
@@ -500,12 +617,15 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
     const bound = server.address();
     return bound && typeof bound !== 'string' ? bound.port : options.port ?? NODE_AGENT_PORT;
   };
+  const mcpAuthContexts = new WeakMap<http.IncomingMessage, AuthContext>();
   const mcpHandler = createMcpHttpHandler({
     mcpOptions: () => ({
       agentUrl: options.mcpHttp?.agentUrl ?? `http://127.0.0.1:${mcpHttpPort()}`,
       exposeAccessControl: false,
       allowedTools: options.mcpHttp?.allowedTools,
     }),
+    authContext: (req: http.IncomingMessage) => mcpAuthContexts.get(req),
+    authStore,
     loopbackOnly: true,
     allowedHosts: () => {
       const port = mcpHttpPort();
@@ -514,9 +634,25 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
   });
   server = http.createServer((req, res) => {
     void (async () => {
+      const requestStarted = Date.now();
+      let auditPathname = '';
+      let auditDecision: AuditDecision = 'allow';
+      let auditDenyReason: string | null = null;
+      let auditEmitted = false;
+      let requestAuthContext: AuthContext | undefined;
+      let auditNode: string | null = null;
+      let auditServiceId: string | null = null;
+      let auditMethod: string | null = null;
+      let auditSkillId: string | null = null;
+      const emitAudit = (fields: AuditEventInput): void => {
+        if (!authStore) return;
+        authStore.appendAuditEvent({ ...fields, latencyMs: fields.latencyMs ?? Date.now() - requestStarted });
+        auditEmitted = true;
+      };
       try {
         const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
         const { pathname } = url;
+        auditPathname = pathname;
         const identity = await nodeIdentity();
         // Sharing belongs to the owning source, independently of the upstream
         // transport/reachability. A forwarded request never counts as local:
@@ -526,14 +662,14 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
         const local = origin.isLoopback;
         // 常驻网关自带的本机 MCP 入口。公网/LAN/Tailnet 来源一律拒绝；即使带
         // 公网 token 也不能从这里调用工具，避免把本机管理面暴露给外部。
-        if (pathname === MCP_HTTP_PATH) {
-          if (!local || origin.forwarded) return json(res, 403, { error: 'MCP HTTP endpoint is loopback-only' });
-          return await mcpHandler(req, res);
+        if (pathname === MCP_HTTP_PATH && (!local || origin.forwarded)) {
+          return json(res, 403, { error: 'MCP HTTP endpoint is loopback-only' });
         }
         const presented = presentedAccessToken(req);
         // 公网 token 证明来访者是本人或已授权的人。sharing 是另一件事：
         // local 表示这个服务不向未授权的外部调用方公开，授权访问仍可见。
         let authorized = local;
+        let publicLegacyAuthorized = false;
         if (options.enforcePublicAccess) {
           let snapshot;
           try {
@@ -556,9 +692,82 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
             if (!snapshot.corrupt && snapshot.public_access.enabled
               && presented && verifyToken(presented, snapshot.public_access.token_hash)) {
               authorized = true;
+              publicLegacyAuthorized = true;
             }
           }
         }
+
+        // ---- Phase B-1 统一 Bearer Token 鉴权中间件（§3.3 / §3.4 / §8.1）----
+        // 除 GET /health 外，:36908 全部路由（含 POST /mcp）都先过这里。
+        const authMode: AuthMode = authStore ? authStore.getMode() : 'audit';
+        let authContext: AuthContext | undefined;
+        if (authStore && pathname !== '/health') {
+          const transport = pathname === MCP_HTTP_PATH ? 'mcp-http' : 'http';
+          const rawTraceHeader = req.headers['x-dreammate-trace-id'];
+          const headerTraceId = typeof rawTraceHeader === 'string' ? rawTraceHeader : null;
+          const traceFromHeader = headerTraceId && isValidTraceId(headerTraceId) ? headerTraceId : undefined;
+          if (presented && presented.startsWith('dmk_') && publicLegacyAuthorized) {
+            // 既有 dmk_ 公网兼容（等价 public-legacy / trusted-full），不得被 TOKEN_INVALID 误杀。
+            authContext = {
+              record: null, scope: { profile: 'trusted-full' },
+              traceId: traceFromHeader ?? generateTraceId(), traceOverrideIgnored: false,
+              authMode, transport, kind: 'public-legacy',
+            };
+          } else if (presented && !presented.startsWith('dmk_')) {
+            const verified = authStore.verifyDataToken(presented);
+            if (!verified.ok) {
+              emitAudit({
+                event: 'auth_denied', decision: 'deny', denyReason: verified.errorCode,
+                authMode, transport, traceId: headerTraceId ?? null, tool: null,
+              });
+              return sendAuthError(res, verified.errorCode, verified.reason, pathname === MCP_HTTP_PATH);
+            }
+            const resolved = resolveTraceId(verified.record, headerTraceId);
+            authContext = {
+              record: verified.record, scope: verified.record.scope,
+              traceId: resolved.traceId, traceOverrideIgnored: resolved.traceOverrideIgnored,
+              authMode, transport, token: presented, kind: 'token',
+            };
+          } else if (authMode === 'strict') {
+            emitAudit({
+              event: 'auth_denied', decision: 'deny', denyReason: 'TOKEN_MISSING',
+              authMode, transport, traceId: headerTraceId ?? null,
+            });
+            return sendAuthError(res, 'TOKEN_MISSING', 'strict 模式必须携带 Bearer Token', pathname === MCP_HTTP_PATH);
+          } else if (local) {
+            // audit 混合模式：无 Token 的本机回环旧请求暂时放行，按 UA + 路径汇总统计。
+            const userAgent = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : 'unknown';
+            authStore.recordLegacyUnauth(`${userAgent} ${pathname}`);
+            authContext = {
+              record: null, scope: { profile: 'trusted-full' },
+              traceId: traceFromHeader ?? generateTraceId(), traceOverrideIgnored: false,
+              authMode, transport, kind: 'legacy-unauth',
+            };
+            auditDecision = 'allow_legacy_unauth';
+          } else {
+            emitAudit({
+              event: 'auth_denied', decision: 'deny', denyReason: 'TOKEN_MISSING',
+              authMode, transport, traceId: headerTraceId ?? null,
+            });
+            return sendAuthError(res, 'TOKEN_MISSING', '未携带 Bearer Token', pathname === MCP_HTTP_PATH);
+          }
+        }
+        requestAuthContext = authContext;
+
+        if (pathname === MCP_HTTP_PATH) {
+          if (authContext) mcpAuthContexts.set(req, authContext);
+          return await mcpHandler(req, res);
+        }
+
+        const scope: TokenScope | undefined = authContext?.scope ?? authContext?.record?.scope;
+        const auditForward = downstreamAuditHeaders(authContext);
+        const scopeDenied = (reason: string | undefined): void => {
+          auditDecision = 'deny';
+          auditDenyReason = 'SCOPE_DENIED';
+          res.setHeader('cache-control', 'no-store');
+          json(res, 403, { error_code: 'SCOPE_DENIED', error: reason ?? '超出 Token Scope 的访问被拒绝' });
+        };
+
         const canAccessService = (id: string): boolean => authorized
           || (mcpSources.sharing(id) ?? registry.get(id)?.sharing) !== 'local';
         const skillRequest = (method: string, params: unknown = {}): Promise<ExecutionResult> =>
@@ -577,6 +786,13 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
 
         if (req.method === 'GET' && pathname === '/manifest') {
           const host = identity.dnsName ?? identity.name;
+          let manifestServices = registry.toServices(host, identity.ipv4).filter(service => canAccessService(service.id));
+          if (scope) {
+            manifestServices = manifestServices.flatMap(service => {
+              const filtered = scopeFilterService(service, scope);
+              return filtered ? [filtered] : [];
+            });
+          }
           const manifest: NodeManifest = {
             node_id: identity.node_id,
             name: identity.name,
@@ -585,29 +801,50 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
             online: true,
             metadata: { protocol_version: PROTOCOL_VERSION, identity_source: identity.source, skill_catalog: '/skills', service_sharing: 'dreammate.service-sharing.v1',
               device: await deviceInfo(identity.node_id) },
-            services: registry.toServices(host, identity.ipv4).filter(service => canAccessService(service.id)),
+            services: manifestServices,
           };
           return json(res, 200, manifest);
         }
 
         if (req.method === 'GET' && pathname === '/services') {
-          return json(res, 200, { node: identity.name, services: registry.list().filter(service => canAccessService(service.id)) });
+          const listServices = registry.list().filter(service => canAccessService(service.id));
+          const visibleServices = scope
+            ? listServices.flatMap(service => {
+              const filtered = scopeFilterService(service, scope);
+              return filtered ? [filtered] : [];
+            })
+            : listServices;
+          return json(res, 200, { node: identity.name, services: visibleServices });
         }
 
         if (req.method === 'GET' && pathname === '/nodes') {
           const { listNetworkNodes } = await import('./identity.js');
-          const nodes = await listNetworkNodes();
+          let nodes = await listNetworkNodes();
+          if (scope) {
+            nodes = nodes.filter(node => evaluateNodeAccess(scope, node.name).allow
+              || evaluateNodeAccess(scope, node.node_id).allow
+              || (node.dnsName ? evaluateNodeAccess(scope, node.dnsName).allow : false)
+              || (node.ipv4 ? evaluateNodeAccess(scope, node.ipv4).allow : false)
+              || (node.is_self && evaluateNodeAccess(scope, 'localhost').allow));
+          }
           const self = nodes.find(node => node.is_self);
           if (self) self.device = await deviceInfo(self.node_id);
           return json(res, 200, { node: identity.name, nodes });
         }
 
         if (req.method === 'GET' && pathname === '/device') {
+          if (scope && !evaluateNodeAccess(scope, 'localhost').allow) {
+            return scopeDenied('节点 localhost 不在 allowedNodes 白名单');
+          }
           return json(res, 200, await deviceInfo(identity.node_id));
         }
         // Publishing a directory is a local management operation; only published skills are readable over the network.
         if (pathname === '/skills/sources' || pathname.startsWith('/skills/sources/')) {
           if (!local) return json(res, 403, { error: 'Skill source management is loopback-only' });
+          if (scope) {
+            const management = evaluateServiceAccess({ scope, action: 'manage' });
+            if (!management.allow) return scopeDenied(management.reason);
+          }
           if (pathname === '/skills/sources' && req.method === 'GET') {
             const result = await skillRequest('sources');
             return json(res, result.status, result.data);
@@ -649,7 +886,14 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
           }
           const result = await skillRequest('catalog', { limit, offset });
           if (result.status === 200 && result.data && typeof result.data === 'object') {
-            return await compressedJson(req, res, { ...result.data, node: identity.name });
+            const payload = result.data as Record<string, unknown>;
+            if (scope && Array.isArray(payload.skills)) {
+              const visible = (payload.skills as unknown[]).filter(skill =>
+                evaluateSkillAccess({ scope, skill: skill as Record<string, unknown>, action: 'search' }).allow);
+              payload.skills = visible;
+              if (typeof payload.total === 'number') payload.total = visible.length;
+            }
+            return await compressedJson(req, res, { ...payload, node: identity.name });
           }
           return json(res, result.status, result.data);
         }
@@ -664,6 +908,10 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
             return json(res, 400, { error: 'Invalid skill resource path' });
           }
           const result = await skillRequest('read', { skill_id: decodeURIComponent(readSkill[1]!), revision, ...(resource !== undefined ? { resource } : {}) });
+          if (scope && result.status === 200 && result.data && typeof result.data === 'object') {
+            const decision = evaluateSkillAccess({ scope, skill: result.data as Record<string, unknown>, action: 'read' });
+            if (!decision.allow) return scopeDenied(decision.reason);
+          }
           return json(res, result.status, result.data);
         }
 
@@ -672,6 +920,10 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
         // sharing policy controls publication independently of the connection.
         if (pathname === '/mcp/sources' || pathname.startsWith('/mcp/sources/')) {
           if (!local) return json(res, 403, { error: 'MCP source management is loopback-only' });
+          if (scope) {
+            const management = evaluateServiceAccess({ scope, action: 'manage' });
+            if (!management.allow) return scopeDenied(management.reason);
+          }
           if (pathname === '/mcp/sources' && req.method === 'GET') {
             return json(res, 200, { sources: mcpSources.list() });
           }
@@ -718,8 +970,13 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
         // direct schema reads, invocation, lifecycle and skill/embedding routes.
         // Hidden sources look absent even when a caller cached their IDs.
         const serviceRoute = /^\/services\/([^/]+)(?:\/|$)/.exec(pathname);
-        if (serviceRoute && !canAccessService(decodeURIComponent(serviceRoute[1]!))) {
-          return json(res, 404, { error: 'no such service' });
+        if (serviceRoute) {
+          const routeServiceId = decodeURIComponent(serviceRoute[1]!);
+          if (!canAccessService(routeServiceId)) return json(res, 404, { error: 'no such service' });
+          if (scope) {
+            const serviceDecision = evaluateServiceAccess({ scope, serviceId: routeServiceId, node: 'localhost', action: 'list' });
+            if (!serviceDecision.allow) return scopeDenied(serviceDecision.reason);
+          }
         }
 
         const getSkillArchive = /^\/services\/([^/]+)\/skills\/([^/]+)\/archive$/.exec(pathname);
@@ -741,6 +998,13 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
           if (!targetSkill) {
             return json(res, 404, { error: `no such skill "${skillName}" in service "${serviceId}"` });
           }
+          if (scope) {
+            const skillDecision = evaluateSkillAccess({
+              scope, action: 'download',
+              skill: { ...(targetSkill as unknown as Record<string, unknown>), skillId: skillName, id: skillName } as unknown as SkillAccessTarget,
+            });
+            if (!skillDecision.allow) return scopeDenied(skillDecision.reason);
+          }
 
           const { stream, cleanup } = archiveSkill({ skill: targetSkill, skillName });
           res.writeHead(200, {
@@ -757,6 +1021,10 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
         const embedService = /^\/services\/([^/]+)\/embed$/.exec(pathname);
         if (req.method === 'POST' && embedService) {
           const id = decodeURIComponent(embedService[1]!);
+          if (scope) {
+            const embedDecision = evaluateServiceAccess({ scope, serviceId: id, node: 'localhost', action: 'list' });
+            if (!embedDecision.allow) return scopeDenied(embedDecision.reason);
+          }
           const service = registry.get(id);
           return service ? proxyEmbedding(req, res, service, () => Boolean(registry.get(id)) && canAccessService(id))
             : json(res, 404, { error: `no such service: ${id}` });
@@ -766,7 +1034,12 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
         if (req.method === 'GET' && getMethod) {
           const id = decodeURIComponent(getMethod[1]!);
           if (!mcpSources.owns(id)) return json(res, 404, { error: 'no such managed MCP source' });
-          return json(res, 200, await mcpSources.describe(id, decodeURIComponent(getMethod[2]!)));
+          const methodName = decodeURIComponent(getMethod[2]!);
+          if (scope) {
+            const methodDecision = evaluateMethodInvoke({ scope, serviceId: id, method: methodName, node: 'localhost' });
+            if (!methodDecision.allow) return scopeDenied(methodDecision.reason);
+          }
+          return json(res, 200, await mcpSources.describe(id, methodName));
         }
 
         const getSingle = /^\/services\/([^/]+)$/.exec(pathname);
@@ -774,9 +1047,13 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
           const id = decodeURIComponent(getSingle[1]!);
           const service = registry.get(id);
           if (service) res.setHeader('etag', serviceEtag(service));
-          return service
-            ? json(res, 200, service)
-            : json(res, 404, { error: `no such service: ${id}` });
+          if (!service) return json(res, 404, { error: `no such service: ${id}` });
+          if (scope) {
+            const filtered = scopeFilterService(service, scope);
+            if (!filtered) return scopeDenied('服务不在当前 Token Scope 内');
+            return json(res, 200, filtered);
+          }
+          return json(res, 200, service);
         }
 
         if (req.method === 'POST' && pathname === '/services') {
@@ -784,6 +1061,10 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
             return json(res, 403, { error: 'registration is loopback-only' });
           }
           const entry = validate(JSON.parse(await readBody(req, 512 * 1024)));
+          if (scope) {
+            const createDecision = evaluateServiceAccess({ scope, serviceId: entry.id, node: 'localhost', action: 'create' });
+            if (!createDecision.allow) return scopeDenied(createDecision.reason);
+          }
           if (mcpSources.owns(entry.id) || entry.metadata?.mcp_source !== undefined) {
             return json(res, 409, { error: 'managed MCP services must be configured through /mcp/sources' });
           }
@@ -804,10 +1085,25 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
           const payload = raw ? JSON.parse(raw) : {};
           // Recheck after reading the body: sharing may have changed meanwhile.
           if (!registry.get(id) || !canAccessService(id)) return json(res, 404, { error: 'no such service' });
+          const invokeMethod = typeof (payload as { method?: unknown }).method === 'string'
+            ? (payload as { method: string }).method
+            : (typeof (payload as { capability?: unknown }).capability === 'string'
+              ? (payload as { capability: string }).capability : undefined);
+          auditServiceId = id;
+          auditMethod = invokeMethod ?? null;
+          if (scope) {
+            const serviceDecision = evaluateServiceAccess({ scope, serviceId: id, node: 'localhost', action: 'invoke' });
+            if (!serviceDecision.allow) return scopeDenied(serviceDecision.reason);
+            const methodDecision = evaluateMethodInvoke({
+              scope, serviceId: id, method: invokeMethod ?? '', node: 'localhost',
+              methodReadOnly: isMethodDescriptorReadOnly(service.methods?.[invokeMethod ?? '']),
+            });
+            if (!methodDecision.allow) return scopeDenied(methodDecision.reason);
+          }
           if (!local && requiresLocalMethod(service, payload)) {
             return json(res, 403, { error: 'Service method is loopback-only' });
           }
-          const result = await execute(service, payload);
+          const result = await execute(service, payload, auditForward);
           return json(res, result.status, result.data);
         }
 
@@ -817,6 +1113,7 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
           const target = registry.list().find(
             (s) =>
               canAccessService(s.id) &&
+              (!scope || evaluateServiceAccess({ scope, serviceId: s.id, node: 'localhost', action: 'invoke' }).allow) &&
               (Boolean(s.capabilities?.includes(capability)) || Boolean(s.methods && capability in s.methods)) &&
               s.metadata?.enabled !== false &&
               s.liveness !== 'down',
@@ -828,10 +1125,19 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
           const payload = raw ? JSON.parse(raw) : {};
           const invocation = { method: capability, capability, ...payload };
           if (!registry.get(target.id) || !canAccessService(target.id)) return json(res, 404, { error: 'no active service found for capability/method' });
+          auditServiceId = target.id;
+          auditMethod = capability;
+          if (scope) {
+            const methodDecision = evaluateMethodInvoke({
+              scope, serviceId: target.id, method: capability, node: 'localhost',
+              methodReadOnly: isMethodDescriptorReadOnly(target.methods?.[capability]),
+            });
+            if (!methodDecision.allow) return scopeDenied(methodDecision.reason);
+          }
           if (!local && requiresLocalMethod(target, invocation, capability)) {
             return json(res, 403, { error: 'Service method is loopback-only' });
           }
-          const result = await execute(target, invocation);
+          const result = await execute(target, invocation, auditForward);
           return json(res, result.status, result.data);
         }
 
@@ -841,6 +1147,10 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
           const service = registry.get(id);
           if (!service) {
             return json(res, 404, { error: `no such service: ${id}` });
+          }
+          if (scope) {
+            const startDecision = evaluateServiceAccess({ scope, serviceId: id, node: 'localhost', action: 'start' });
+            if (!startDecision.allow) return scopeDenied(startDecision.reason);
           }
           if (!service.lifecycle?.can_spawn || !service.lifecycle?.start_command) {
             return json(res, 400, {
@@ -896,6 +1206,10 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
           if (!service) {
             return json(res, 404, { error: `no such service: ${id}` });
           }
+          if (scope) {
+            const stopDecision = evaluateServiceAccess({ scope, serviceId: id, node: 'localhost', action: 'stop' });
+            if (!stopDecision.allow) return scopeDenied(stopDecision.reason);
+          }
           if (!service.lifecycle?.can_shutdown || !service.lifecycle?.stop_endpoint || !service.port) {
             return json(res, 400, {
               error: `service "${id}" cannot be stopped via HTTP (missing stop_endpoint, no port, or can_shutdown is false)`,
@@ -925,6 +1239,10 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
             return json(res, 403, { error: 'deregistration is loopback-only' });
           }
           const id = decodeURIComponent(remove[1]!);
+          if (scope) {
+            const deleteDecision = evaluateServiceAccess({ scope, serviceId: id, node: 'localhost', action: 'delete' });
+            if (!deleteDecision.allow) return scopeDenied(deleteDecision.reason);
+          }
           if (mcpSources.owns(id)) {
             return json(res, 409, { error: 'remove managed MCP services through /mcp/sources/:id' });
           }
@@ -945,6 +1263,21 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
         json(res, error instanceof McpSourceError || error instanceof CatalogError || error instanceof ToolNameError || error instanceof SkillProviderError || error instanceof RequestBodyTooLargeError ? error.status : 400,
           { error: error instanceof Error ? error.message : String(error), ...(error instanceof ToolNameError ? { candidates: error.candidates } : {}),
             ...(error instanceof SkillProviderError ? { code: error.code } : {}) });
+      } finally {
+        if (authStore && auditPathname && auditPathname !== '/health' && !auditEmitted) {
+          authStore.appendAuditEvent({
+            ...authAuditFields(requestAuthContext),
+            event: 'dataplane_request',
+            tool: null,
+            node: auditNode,
+            serviceId: auditServiceId,
+            method: auditMethod,
+            skillId: auditSkillId,
+            decision: auditDecision,
+            denyReason: auditDenyReason,
+            latencyMs: Date.now() - requestStarted,
+          });
+        }
       }
     })();
   });
@@ -953,7 +1286,20 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
     registry.stop();
     void mcpSources.stop();
   });
-  return { server, registry, mcpSources };
+  if (authStore) AGENT_AUTH_STORES.set(server, authStore);
+  return { server, registry, mcpSources, ...(authStore ? { authStore } : {}) };
+}
+
+const AGENT_AUTH_STORES = new WeakMap<http.Server, AuthStore>();
+
+/** 取回 createAgent 内部使用的 AuthStore（测试/运维观察 legacyUnauthSummary 等）。 */
+export function getAgentAuthStore(server: http.Server): AuthStore | undefined {
+  return AGENT_AUTH_STORES.get(server);
+}
+
+/** Phase B-1 文档用名：与 createAgent 等价的兼容别名。 */
+export function createServer(options: AgentOptions = {}): ReturnType<typeof createAgent> {
+  return createAgent(options);
 }
 
 function presentedAccessToken(req: http.IncomingMessage): string | undefined {
