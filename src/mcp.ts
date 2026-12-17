@@ -36,7 +36,7 @@ import { installMcpReload } from './mcp-runtime.js';
 import { loadPrivateMcpSources, type PrivateMcpSources } from './mcp-client-sources.js';
 import { DEVICE_INFO_PROTOCOL, parseDeviceInfo } from './device-info.js';
 import { needsTypeRestore, restoreTypedParams } from './param-types.js';
-import { resolveAutoAuthToken } from './auth-cli.js';
+import { resolveAutoAuthToken, resolveIssuerToken } from './auth-cli.js';
 import {
   authContextScope,
   evaluateMcpTool,
@@ -44,11 +44,13 @@ import {
   evaluateNodeAccess,
   evaluateServiceAccess,
   evaluateSkillAccess,
+  filterServiceSkillEntriesForScope,
   isMethodDescriptorReadOnly,
   applySkillHints,
+  resolveTraceId,
   type AuthContext,
 } from './auth-policy.js';
-import type { AuthStore } from './auth-store.js';
+import { AuthStore } from './auth-store.js';
 import type { TokenScope } from './auth-types.js';
 
 // Follow the handler generation during SIGHUP reloads so a resident client does
@@ -89,6 +91,38 @@ export interface McpOptions {
   authToken?: string;
   /** Phase B-1：认证根目录（默认 ~/.1agents/auth），stdio 自动取证缓存用。 */
   authDir?: string;
+  /** stdio 模式本地验证 authToken 失败时的 TOKEN_* 错误（fail-closed，禁止执行）。 */
+  authTokenError?: { errorCode: 'TOKEN_INVALID' | 'TOKEN_EXPIRED' | 'TOKEN_REVOKED'; reason: string };
+}
+
+/**
+ * Phase B-1 M5：stdio / CLI 模式只有 authToken、没有注入 authContext 时，
+ * 用本地 authStore/authDir 验证它并构造正式 AuthContext（record + traceId），
+ * 让 tools/list、search_tools、list_services、inspect、invoke（含 @client）都受 TokenScope 硬鉴权。
+ * 验证失败则留 `authTokenError`，由调用入口 fail-closed 返回明确 TOKEN_* 错误。
+ */
+function resolveStdioAuthContext(options: McpOptions): McpOptions {
+  if (options.authContext || options.authTokenError || !options.authToken) return options;
+  if (!options.authStore && !options.authDir) return options;
+  const store = options.authStore ?? new AuthStore({ authDir: options.authDir });
+  const verified = store.verifyDataToken(options.authToken);
+  if (!verified.ok) {
+    return { ...options, authTokenError: { errorCode: verified.errorCode, reason: verified.reason } };
+  }
+  const resolved = resolveTraceId(verified.record, undefined);
+  return {
+    ...options,
+    authContext: {
+      record: verified.record,
+      scope: verified.record.scope,
+      traceId: resolved.traceId,
+      traceOverrideIgnored: resolved.traceOverrideIgnored,
+      authMode: store.getMode(),
+      transport: 'stdio',
+      token: options.authToken,
+      kind: 'token',
+    },
+  };
 }
 
 const DEFAULT_AGENT_URL = `http://127.0.0.1:${DEFAULT_PORTS['node-agent']}`;
@@ -612,6 +646,19 @@ function scopeDeniedResult(reason?: string): CallToolResult {
   return jsonResult({ error_code: 'SCOPE_DENIED', error: reason ?? '超出 Token Scope 的访问被拒绝', decision: 'deny' }, true);
 }
 
+/** Phase B-1：节点参数规范化（localhost 别名 / URL host）；用于任何网络 I/O 之前的 evaluateNodeAccess 硬边界。 */
+function normalizedNodeName(node: string | undefined | null): string {
+  if (node === undefined || node === null) return 'localhost';
+  const trimmed = String(node).trim();
+  if (!trimmed) return 'localhost';
+  if (/^https?:\/\//i.test(trimmed)) {
+    try { return new URL(trimmed).hostname.replace(/^\[|\]$/g, '').toLowerCase() || 'localhost'; } catch { return trimmed; }
+  }
+  const lowered = trimmed.toLowerCase();
+  if (lowered === 'local' || lowered === 'localhost' || lowered === '127.0.0.1' || lowered === '::1') return 'localhost';
+  return trimmed;
+}
+
 type ScopeService = RegisteredService & { node?: string; gateway_url?: string };
 
 function isLocalGatewayUrl(agentUrl: string, url: string | undefined): boolean {
@@ -730,7 +777,16 @@ function pruneServiceForScope<T extends ScopeService>(service: T, scope: TokenSc
     if (methodAllowed(name, descriptor)) methods[name] = descriptor;
   }
   const capabilities = (service.capabilities ?? []).filter(name => methodAllowed(name, service.methods?.[name]));
-  return { ...service, methods, ...(service.capabilities !== undefined ? { capabilities } : {}) };
+  let pruned: T = { ...service, methods, ...(service.capabilities !== undefined ? { capabilities } : {}) };
+  // M8：受限 Token 过滤服务列表时，一并裁剪 service.skills / metadata.skills 中不在 skillScope 内的条目。
+  if (service.skills !== undefined) {
+    pruned = { ...pruned, skills: filterServiceSkillEntriesForScope(service.skills, scope) as T['skills'] };
+  }
+  const metadata = service.metadata as Record<string, unknown> | undefined;
+  if (metadata && typeof metadata === 'object' && metadata.skills !== undefined) {
+    pruned = { ...pruned, metadata: { ...metadata, skills: filterServiceSkillEntriesForScope(metadata.skills, scope) } as T['metadata'] };
+  }
+  return pruned;
 }
 
 function filterServicesForScope<T extends ScopeService>(services: readonly T[], scope: TokenScope, agentUrl: string): T[] {
@@ -774,14 +830,18 @@ function structurallyVisibleMcpTools(options: McpOptions = {}): typeof MCP_TOOLS
 }
 
 export function visibleMcpTools(options: McpOptions = {}): typeof MCP_TOOLS {
-  const base = structurallyVisibleMcpTools(options);
-  const scope = scopeOf(options);
-  const context = options.authContext;
+  const resolved = resolveStdioAuthContext(options);
+  // authToken 存在但本地验不出来：fail-closed，不暴露任何工具。
+  if (resolved.authTokenError) return [];
+  const base = structurallyVisibleMcpTools(resolved);
+  const scope = scopeOf(resolved);
+  const context = resolved.authContext;
   if (!context || !scope) return base;
   return base.filter(tool => evaluateMcpTool({ scope, tool: tool.name, transport: context.transport }).allow);
 }
 
 export function createMcpServer(options: McpOptions = {}): Server {
+  const resolvedOptions = resolveStdioAuthContext(options);
   const server = new Server(
     {
       name: 'dreammate-mcp',
@@ -795,11 +855,11 @@ export function createMcpServer(options: McpOptions = {}): Server {
   );
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
-    return { tools: visibleMcpTools(options) };
+    return { tools: visibleMcpTools(resolvedOptions) };
   });
 
   server.setRequestHandler(CallToolRequestSchema, async (request) =>
-    callDreammateTool(request.params.name, request.params.arguments ?? {}, options),
+    callDreammateTool(request.params.name, request.params.arguments ?? {}, resolvedOptions),
   );
 
   return server;
@@ -873,10 +933,17 @@ async function callAccessTool(args: Record<string, unknown>, options: McpOptions
   if (!['http:', 'https:'].includes(parsed.protocol) || !(host === 'localhost' || host === '127.0.0.1' || host === '::1')) {
     return jsonResult({ error: '访问控制只能连本机回环' }, true);
   }
+  // Phase B-1 M13：仅本地 stdio 入口（exposeAccessControl: true）自动附带本机 dmi_；
+  // 优先 DREAMMATE_ISSUER_TOKEN → <authDir>/issuer.token；绝不用数据面 authToken 冒充控制面凭据。
+  const headers: Record<string, string> = action === 'status' ? {} : { 'content-type': 'application/json' };
+  if (options.exposeAccessControl === true) {
+    const issuerToken = resolveIssuerToken({ authDir: options.authDir });
+    if (issuerToken) headers.authorization = `Bearer ${issuerToken}`;
+  }
   try {
     const response = await fetch(`${parsed.origin}/access`, {
       method: action === 'status' ? 'GET' : 'POST',
-      headers: action === 'status' ? undefined : { 'content-type': 'application/json' },
+      headers,
       body: action === 'status' ? undefined : JSON.stringify({ action }),
       signal: AbortSignal.timeout(5000),
       redirect: 'error',
@@ -917,6 +984,14 @@ export async function callDreammateTool(
   args: Record<string, unknown> = {},
   options: McpOptions = {},
 ): Promise<CallToolResult> {
+  options = resolveStdioAuthContext(options);
+  if (options.authTokenError) {
+    return jsonResult({
+      error_code: options.authTokenError.errorCode,
+      error: options.authTokenError.reason,
+      decision: 'deny',
+    }, true);
+  }
   const started = Date.now();
   const context = options.authContext;
   const scope = scopeOf(options);
@@ -984,8 +1059,14 @@ async function callDreammateToolInternal(
         if (args.node !== undefined && (typeof args.node !== 'string' || !args.node.trim())) return jsonResult({ error: 'node 必须是非空字符串' }, true);
         const searchArgs = { ...args, limit: args.limit ?? 15, max_chars: args.max_chars ?? 12000 };
         parsePageOptions(searchArgs);
-        const found = await discoverSkills(agentUrl, (args.node as string | undefined) ?? 'all', options);
         const scope = scopeOf(options);
+        const requestedNode = args.node as string | undefined;
+        // 先规范化目标节点并强制 evaluateNodeAccess（任何网络 I/O 之前），越权立即 SCOPE_DENIED。
+        if (scope && requestedNode !== undefined && requestedNode !== 'all') {
+          const nodeDecision = evaluateNodeAccess(scope, normalizedNodeName(requestedNode));
+          if (!nodeDecision.allow) return scopeDeniedResult(nodeDecision.reason);
+        }
+        const found = await discoverSkills(agentUrl, (args.node as string | undefined) ?? 'all', options);
         // 四点一致：搜索只能看到通过 Skill 硬边界的命中结果（hintSkillIds 只做排序加权）。
         const localNames = localScanNodeNames(found.evidence.scans, agentUrl);
         const allowedSkills = scope
@@ -1020,8 +1101,13 @@ async function callDreammateToolInternal(
           || resource.startsWith('/') || resource.includes('\\') || resource.includes('\0') || resource.split('/').some(part => part === '..' || part === '.' || part === '')
           || /^[A-Za-z]:/.test(resource))) return jsonResult({ error: 'resource 必须是技能包内的相对文件路径' }, true);
         const node = args.node as string | undefined;
-        const target = await resolveNodeBaseUrl(agentUrl, node, options.nodeDirectory, options);
         const readScope = scopeOf(options);
+        if (readScope) {
+          // 先规范化目标节点并强制 evaluateNodeAccess（任何网络 I/O 之前）。
+          const nodeDecision = evaluateNodeAccess(readScope, normalizedNodeName(node));
+          if (!nodeDecision.allow) return scopeDeniedResult(nodeDecision.reason);
+        }
+        const target = await resolveNodeBaseUrl(agentUrl, node, options.nodeDirectory, options);
         if (readScope) {
           // 直接传 skill_id + revision 不能绕过 search_skills：先查目录元数据做 evaluateSkillAccess 硬边界校验。
           const catalog = await discoverSkills(agentUrl, node ?? 'localhost', options);
@@ -1532,12 +1618,16 @@ async function callDreammateToolInternal(
           };
         }
 
-        const targetUrl = await resolveNodeBaseUrl(agentUrl, node, options.nodeDirectory, options);
         const downloadScope = scopeOf(options);
+        const downloadNode = normalizedNodeName(node);
         if (downloadScope) {
-          const downloadNode = node === undefined || node === 'localhost' || node === '127.0.0.1' ? 'localhost' : node;
+          const nodeDecision = evaluateNodeAccess(downloadScope, downloadNode);
+          if (!nodeDecision.allow) return scopeDeniedResult(nodeDecision.reason);
           const serviceDecision = evaluateServiceAccess({ scope: downloadScope, serviceId, node: downloadNode, action: 'download' });
           if (!serviceDecision.allow) return scopeDeniedResult(serviceDecision.reason);
+        }
+        const targetUrl = await resolveNodeBaseUrl(agentUrl, node, options.nodeDirectory, options);
+        if (downloadScope) {
           let serviceInfo: RegisteredService | undefined;
           try {
             const infoRes = await fetch(`${targetUrl}/services/${encodeURIComponent(serviceId)}`, {

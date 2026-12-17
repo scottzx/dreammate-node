@@ -130,6 +130,8 @@ export interface VerifyDataTokenFail {
   ok: false;
   errorCode: 'TOKEN_INVALID' | 'TOKEN_EXPIRED' | 'TOKEN_REVOKED';
   reason: string;
+  /** 已命中的过期/吊销记录（只读，绝不放行）；供审计完整记录 jti/sessionId/jobId/attemptId/roleId。 */
+  matchedRecord?: TokenRecord;
 }
 
 export type VerifyDataTokenResult = VerifyDataTokenOk | VerifyDataTokenFail;
@@ -275,14 +277,63 @@ export class AuthStore {
     writeFileAtomic(this.statePath, serialize({ ...state, version: AUTH_STATE_VERSION }));
   }
 
+  /**
+   * 读 tokens.json。损坏（非法 JSON / 结构不对）时绝不静默当空状态：
+   * 抛 TOKENS_CORRUPT，让数据面 fail-closed 且拒绝写覆盖损坏文件。
+   */
   private readTokens(): TokenRecord[] {
-    const value = readJsonFile(this.tokensPath);
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return [];
+    let raw: string;
+    try {
+      raw = fs.readFileSync(this.tokensPath, 'utf8');
+    } catch (error) {
+      if (isNodeError(error, 'ENOENT')) return [];
+      throw error;
+    }
+    let value: unknown;
+    try {
+      value = JSON.parse(raw);
+    } catch (error) {
+      throw new AuthStoreError(
+        'TOKENS_CORRUPT',
+        `tokens.json 已损坏（非法 JSON），已 fail-closed：${error instanceof Error ? error.message : String(error)}`,
+        503,
+      );
+    }
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      throw new AuthStoreError('TOKENS_CORRUPT', 'tokens.json 结构损坏（顶层不是对象），已 fail-closed', 503);
+    }
     const tokens = (value as { tokens?: unknown }).tokens;
-    return Array.isArray(tokens) ? tokens as TokenRecord[] : [];
+    if (!Array.isArray(tokens)) {
+      throw new AuthStoreError('TOKENS_CORRUPT', 'tokens.json 结构损坏（缺少 tokens 数组），已 fail-closed', 503);
+    }
+    return tokens as TokenRecord[];
+  }
+
+  /** 探测 tokens.json 是否损坏（供数据面 fail-closed 判定，不抛错）。 */
+  getTokensCorruption(): { corrupt: boolean; reason: string | null } {
+    try {
+      this.readTokens();
+      return { corrupt: false, reason: null };
+    } catch (error) {
+      if (error instanceof AuthStoreError && error.code === 'TOKENS_CORRUPT') {
+        return { corrupt: true, reason: error.message };
+      }
+      throw error;
+    }
+  }
+
+  isTokensCorrupt(): boolean {
+    return this.getTokensCorruption().corrupt;
   }
 
   private writeTokens(tokens: TokenRecord[]): void {
+    // 损坏状态下拒绝写覆盖：必须先由人工修复。
+    try {
+      this.readTokens();
+    } catch (error) {
+      if (error instanceof AuthStoreError && error.code === 'TOKENS_CORRUPT') throw error;
+      throw error;
+    }
     const state: TokenFileState = { version: 1, tokens };
     writeFileAtomic(this.tokensPath, serialize(state));
   }
@@ -494,7 +545,15 @@ export class AuthStore {
       return { ok: false, errorCode: 'TOKEN_INVALID', reason: 'Token 格式非法' };
     }
     const hash = sha256Hex(token);
-    const tokens = this.readTokens();
+    let tokens: TokenRecord[];
+    try {
+      tokens = this.readTokens();
+    } catch (error) {
+      if (error instanceof AuthStoreError && error.code === 'TOKENS_CORRUPT') {
+        return { ok: false, errorCode: 'TOKEN_INVALID', reason: error.message };
+      }
+      throw error;
+    }
     let record = tokens.find(item => item.token_hash === hash);
     if (!record) {
       // rotateToken(graceSec>0) 的旧密文宽限窗口
@@ -505,8 +564,12 @@ export class AuthStore {
         && Date.parse(item.previous_token_valid_until) > nowMs);
     }
     if (!record) return { ok: false, errorCode: 'TOKEN_INVALID', reason: 'Token 哈希不匹配' };
-    if (record.revoked_at) return { ok: false, errorCode: 'TOKEN_REVOKED', reason: record.revoked_reason ?? 'Token 已被吊销' };
-    if (this.isExpired(record, this.now())) return { ok: false, errorCode: 'TOKEN_EXPIRED', reason: 'Token 已过期' };
+    if (record.revoked_at) {
+      return { ok: false, errorCode: 'TOKEN_REVOKED', reason: record.revoked_reason ?? 'Token 已被吊销', matchedRecord: record };
+    }
+    if (this.isExpired(record, this.now())) {
+      return { ok: false, errorCode: 'TOKEN_EXPIRED', reason: 'Token 已过期', matchedRecord: record };
+    }
     return { ok: true, record, tokenType: record.tokenType };
   }
 
@@ -637,12 +700,22 @@ export class AuthStore {
     const sessionTokens = tokens.filter(record => record.tokenType === 'session' && record.claims.sessionId === input.sessionId);
     const active = sessionTokens.find(record => !record.revoked_at && !this.isExpired(record, this.now()));
     if (active) {
+      // 命中活跃记录：只允许刷新可变 scope（与 updated_at），绝不原地改不可变身份 Claims。
+      const immutableFields = ['originSessionId', 'roleLayer', 'roleId', 'superagentId', 'projectRoot'] as const;
+      for (const field of immutableFields) {
+        const supplied = input[field];
+        if (supplied === undefined) continue;
+        const existing = (active.claims as unknown as Record<string, unknown>)[field];
+        if (existing !== supplied) {
+          throw new AuthStoreError(
+            'IMMUTABLE_CLAIMS_CONFLICT',
+            `ensureSessionToken 入参 ${field}=${JSON.stringify(supplied)} 与既有活跃 dms_ 的不可变 Claims 冲突（既有 ${JSON.stringify(existing ?? null)}）`,
+            409,
+          );
+        }
+      }
       active.scope = nextScope;
-      if (input.originSessionId !== undefined) active.claims.originSessionId = input.originSessionId;
-      if (input.roleLayer !== undefined) active.claims.roleLayer = input.roleLayer;
-      if (input.roleId !== undefined) active.claims.roleId = input.roleId;
-      if (input.superagentId !== undefined) active.claims.superagentId = input.superagentId;
-      if (input.projectRoot !== undefined) active.claims.projectRoot = input.projectRoot;
+      active.updated_at = this.iso();
       this.writeTokens(tokens);
       return { jti: active.jti, created: false, record: active };
     }

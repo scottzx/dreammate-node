@@ -158,6 +158,8 @@ export interface TokenRecord {
   rotated_at?: string | null;
   label?: string | null;
   last_used_at?: string | null;
+  /** 可变元数据（例如 ensureSessionToken 原地刷新 scope 的时间）。 */
+  updated_at?: string | null;
   /** rotateToken(graceSec>0) 的旧密文宽限窗口，默认不存在。 */
   previous_token_hash?: string | null;
   previous_token_valid_until?: string | null;
@@ -475,13 +477,75 @@ function entryCovered(older: string, candidate: string): boolean {
   return false;
 }
 
-function isAllowlistCovered(oldList: string[] | undefined, nextList: string[] | undefined, oldWasOpen: boolean): boolean {
-  const next = normalizedList(nextList);
-  if (next.length === 0) return true;
-  if (oldWasOpen) return true;
-  const old = normalizedList(oldList);
-  if (old.length === 0) return false;
-  return next.every(entry => old.some(base => entryCovered(base, entry)));
+/**
+ * 某个白名单维度的「实际有效权限集合」：
+ * - `open: true` 表示该维度没有限制（全集 UNBOUNDED）；
+ * - `open: false` 表示有限集合（patterns 用 `*` 通配；空数组表示什么都放行不了）。
+ *
+ * 必须按「判定器实际怎么用这个字段」来推导，不能只看原始字段是否有值：
+ * - restricted 省略 allowedNodes → 默认 ['localhost']；
+ * - restricted 省略 allowedScopes → 默认 ['global','shared']；
+ * - allowedSkillIds/Tags/Sources 省略或空数组 → 完全不设限（UNBOUNDED）；
+ * - trusted-full 显式设置 allowedServices 等 → 有效集合就是该显式集合，不是全集。
+ */
+type EffectiveAllowSet = { open: true } | { open: false; patterns: string[] };
+
+const OPEN_ALLOW_SET: EffectiveAllowSet = { open: true };
+
+function finiteAllowSet(patterns: string[]): EffectiveAllowSet {
+  return { open: false, patterns };
+}
+
+function isEffectiveSubset(previous: EffectiveAllowSet, next: EffectiveAllowSet): boolean {
+  if (previous.open) return true;
+  if (next.open) return false;
+  return next.patterns.every(candidate => previous.patterns.some(base => entryCovered(base, candidate)));
+}
+
+function isLocalNodeAliasValue(value: string): boolean {
+  const lowered = value.toLowerCase();
+  return lowered === 'local' || lowered === 'localhost' || lowered === '127.0.0.1' || lowered === '::1';
+}
+
+/** 与 evaluateNodeAccess 的 localhost 别名兜底保持一致。 */
+function nodeEntryCovered(base: string, candidate: string): boolean {
+  if (entryCovered(base, candidate)) return true;
+  if (isLocalNodeAliasValue(candidate)
+    && (base === 'localhost' || base === '127.0.0.1' || base === '*')) return true;
+  return false;
+}
+
+function isNodeAllowlistSubset(previous: EffectiveAllowSet, next: EffectiveAllowSet): boolean {
+  if (previous.open) return true;
+  if (next.open) return false;
+  return next.patterns.every(candidate => previous.patterns.some(base => nodeEntryCovered(base, candidate)));
+}
+
+type StandardAllowField = 'allowedMcpTools' | 'allowedServices' | 'allowedMethods';
+
+function effectiveStandardAllowlist(scope: TokenScope, field: StandardAllowField): EffectiveAllowSet {
+  const list = normalizedList(scope[field]);
+  if (list.length > 0) return finiteAllowSet(list);
+  return scope.profile === 'restricted' ? finiteAllowSet([]) : OPEN_ALLOW_SET;
+}
+
+function effectiveNodeAllowlist(scope: TokenScope): EffectiveAllowSet {
+  if (scope.allowedNodes === undefined) {
+    return scope.profile === 'restricted' ? finiteAllowSet(['localhost']) : OPEN_ALLOW_SET;
+  }
+  return finiteAllowSet(normalizedList(scope.allowedNodes));
+}
+
+function effectiveSkillVisibilityScopes(scope: TokenScope): SkillVisibilityScope[] {
+  const explicit = scope.skillScope?.allowedScopes;
+  if (explicit !== undefined) return [...new Set(explicit)];
+  return scope.profile === 'trusted-full' ? ['project', 'shared', 'global'] : ['global', 'shared'];
+}
+
+function effectiveSkillAllowlist(scope: TokenScope, field: 'allowedSkillIds' | 'allowedSkillTags' | 'allowedSkillSources'): EffectiveAllowSet {
+  const list = normalizedList(scope.skillScope?.[field]);
+  // Skill 白名单字段只有「非空数组」才触发白名单检查；省略/空数组都是不设限（UNBOUNDED）。
+  return list.length > 0 ? finiteAllowSet(list) : OPEN_ALLOW_SET;
 }
 
 function denyListNarrowed(oldList: string[] | undefined, nextList: string[] | undefined): boolean {
@@ -493,11 +557,18 @@ function sameResolvedPath(a: string, b: string): boolean {
   return path.resolve(a) === path.resolve(b);
 }
 
-function isRootAllowlistCovered(oldRoots: string[] | undefined, nextRoots: string[] | undefined): boolean {
+/** `next` 的根目录落在 `previous` 的某个根目录之内（子目录更窄，合法）。 */
+function rootWithin(base: string, candidate: string): boolean {
+  if (sameResolvedPath(base, candidate)) return true;
+  const relative = path.relative(path.resolve(base), path.resolve(candidate));
+  return relative !== '' && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+function isRootAllowlistSubset(previousRoots: string[] | undefined, nextRoots: string[] | undefined): boolean {
   const next = normalizedList(nextRoots);
-  if (next.length === 0) return true;
-  const old = normalizedList(oldRoots);
-  return next.every(root => old.some(base => sameResolvedPath(base, root)));
+  if (next.length === 0) return true; // 不给任何 project 根目录 = 更窄
+  const old = normalizedList(previousRoots);
+  return next.every(root => old.some(base => rootWithin(base, root)));
 }
 
 /**
@@ -513,15 +584,13 @@ export function scopeNarrowingViolations(previous: TokenScope, next: TokenScope)
   if (previous.readOnly === true && next.readOnly !== true) {
     issues.push('禁止把 readOnly 从 true 改为 false');
   }
-  const previousOpen = previous.profile === 'trusted-full';
-  const allowFields: Array<keyof TokenScope> = ['allowedMcpTools', 'allowedNodes', 'allowedServices', 'allowedMethods'];
-  for (const field of allowFields) {
-    const oldValue = previous[field] as string[] | undefined;
-    const nextValue = next[field] as string[] | undefined;
-    const oldEffective = field === 'allowedNodes' && !previousOpen ? (oldValue ?? ['localhost']) : oldValue;
-    if (!isAllowlistCovered(oldEffective, nextValue, previousOpen)) {
-      issues.push(`禁止扩展 ${String(field)} 超出原边界`);
+  for (const field of ['allowedMcpTools', 'allowedServices', 'allowedMethods'] as const) {
+    if (!isEffectiveSubset(effectiveStandardAllowlist(previous, field), effectiveStandardAllowlist(next, field))) {
+      issues.push(`禁止扩展 ${field} 超出原边界`);
     }
+  }
+  if (!isNodeAllowlistSubset(effectiveNodeAllowlist(previous), effectiveNodeAllowlist(next))) {
+    issues.push('禁止扩展 allowedNodes 超出原边界');
   }
   const denyFields: Array<keyof TokenScope> = ['deniedMcpTools', 'deniedServices', 'deniedMethods'];
   for (const field of denyFields) {
@@ -529,23 +598,25 @@ export function scopeNarrowingViolations(previous: TokenScope, next: TokenScope)
       issues.push(`禁止缩减 ${String(field)} 黑名单（等同提权）`);
     }
   }
-  const oldSkill = previous.skillScope ?? {};
-  const nextSkill = next.skillScope ?? {};
-  const oldScopesOpen = previousOpen;
-  const oldScopes = oldScopesOpen ? undefined : (oldSkill.allowedScopes ?? (['global', 'shared'] as SkillVisibilityScope[]));
-  if (!isAllowlistCovered(oldScopes as string[] | undefined, nextSkill.allowedScopes as string[] | undefined, oldScopesOpen)) {
+
+  const oldScopes = new Set(effectiveSkillVisibilityScopes(previous));
+  const nextScopes = effectiveSkillVisibilityScopes(next);
+  if (nextScopes.some(scopeName => !oldScopes.has(scopeName))) {
     issues.push('禁止扩展 skillScope.allowedScopes 超出原边界');
   }
-  if (!isRootAllowlistCovered(oldSkill.allowedProjectRoots, nextSkill.allowedProjectRoots)) {
+  if (!isRootAllowlistSubset(previous.skillScope?.allowedProjectRoots, next.skillScope?.allowedProjectRoots)) {
     issues.push('禁止扩展 skillScope.allowedProjectRoots 超出原边界');
   }
   for (const field of ['allowedSkillIds', 'allowedSkillTags', 'allowedSkillSources'] as const) {
-    if (!isAllowlistCovered(oldSkill[field], nextSkill[field], oldScopesOpen)) {
+    if (!isEffectiveSubset(effectiveSkillAllowlist(previous, field), effectiveSkillAllowlist(next, field))) {
       issues.push(`禁止扩展 skillScope.${field} 超出原边界`);
     }
   }
-  if (!denyListNarrowed(oldSkill.deniedSkillIds, nextSkill.deniedSkillIds)) {
+  if (!denyListNarrowed(previous.skillScope?.deniedSkillIds, next.skillScope?.deniedSkillIds)) {
     issues.push('禁止缩减 skillScope.deniedSkillIds 黑名单（等同提权）');
   }
   return issues;
 }
+
+/** 与 `scopeNarrowingViolations` 等价的文档用名（dmt_ Scope PATCH 只许收窄）。 */
+export const validateTaskScopeNarrowing = scopeNarrowingViolations;
