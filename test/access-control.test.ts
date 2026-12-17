@@ -59,10 +59,11 @@ test('控制面只在回环上签发、掩码和展示 token', async () => {
   const dir = tempDir();
   const statePath = path.join(dir, 'access.json');
   const tokenPath = path.join(dir, 'token');
-  const control = await startAccessControl({ port: 0, statePath, tokenPath });
+  // Phase B-1 起控制面默认强制 dmi_ 鉴权；这条旧测试只覆盖 /access 语义，显式关掉测试选项。
+  const control = await startAccessControl({ port: 0, statePath, tokenPath, requireIssuerAuth: false });
   const base = `http://127.0.0.1:${control.port}`;
   try {
-    await assert.rejects(() => startAccessControl({ port: 0, host: '0.0.0.0', statePath, tokenPath }), /回环/);
+    await assert.rejects(() => startAccessControl({ port: 0, host: '0.0.0.0', statePath, tokenPath, requireIssuerAuth: false }), /回环/);
     const before = await fetch(`${base}/access`);
     assert.equal((await before.json() as { enabled: boolean }).enabled, false);
 
