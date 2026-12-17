@@ -20,7 +20,7 @@ function status(expected: number): (error: unknown) => boolean {
   return error => error instanceof SkillSourceError && error.status === expected;
 }
 
-test('project sources discover only conventional roots, deduplicate aliases, and expose summaries without paths or bodies', async t => {
+test('project sources discover only conventional roots, deduplicate aliases, and expose normalized project roots without bodies', async t => {
   const dir = fixture(t);
   skill(path.join(dir, '.agents/skills/alpha'));
   skill(path.join(dir, 'skills/beta'));
@@ -38,7 +38,10 @@ test('project sources discover only conventional roots, deduplicate aliases, and
   assert.deepEqual(catalog.skills.map(item => item.name).sort(), ['alpha', 'beta']);
   assert.deepEqual(catalog.diagnostics, []);
   assert.doesNotMatch(JSON.stringify(catalog), /Private source instructions/);
-  assert.ok(!JSON.stringify(catalog).includes(dir));
+  for (const item of catalog.skills) {
+    assert.equal(item.visibilityScope, 'project');
+    assert.equal(item.project_root, fs.realpathSync(dir));
+  }
   assert.deepEqual((await manager.list()).map(item => item.skill_count), [2]);
 });
 

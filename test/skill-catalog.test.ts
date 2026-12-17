@@ -112,3 +112,62 @@ test('partial catalog results stay usable when the later page is unavailable', a
   assert.equal(result.structuredContent!.total_candidates, 1);
   assert.equal((result.structuredContent!.results as { name: string }[])[0]!.name, 'first');
 });
+
+test('skill catalog validates and passes through visibilityScope, project_root and tags', async t => {
+  const boundaryTags = Array.from({ length: 16 }, (_, index) => `${'t'.repeat(60)}${String(index).padStart(4, '0')}`);
+  const base = await fixture(t, (_req, res) => send(res, { skills: [{
+    ...skill('project-skill'), scope: 'project', visibilityScope: 'project',
+    project_root: '/Users/example/project', tags: boundaryTags,
+  }] }));
+  const result = await scanSkillCatalog(base, 'fixture');
+  assert.equal(result.scan.status, 'ok');
+  assert.deepEqual(result.skills[0], {
+    ...skill('project-skill'), node: 'fixture', scope: 'project', visibilityScope: 'project',
+    project_root: '/Users/example/project', tags: boundaryTags,
+  });
+});
+
+test('skill catalog accepts legacy summaries that omit all three Phase B metadata fields', async t => {
+  const base = await fixture(t, (_req, res) => send(res, { skills: [skill('legacy')] }));
+  const result = await scanSkillCatalog(base, 'fixture');
+  assert.equal(result.scan.status, 'ok');
+  assert.deepEqual(result.skills, [{ ...skill('legacy'), node: 'fixture' }]);
+  assert.equal('visibilityScope' in result.skills[0]!, false);
+  assert.equal('project_root' in result.skills[0]!, false);
+  assert.equal('tags' in result.skills[0]!, false);
+});
+
+test('skill catalog rejects malformed Phase B metadata instead of passing it through', async t => {
+  const invalid: Record<string, unknown>[] = [
+    { visibilityScope: 'everyone' },
+    { visibilityScope: 1 },
+    { visibilityScope: null },
+    { project_root: '' },
+    { project_root: 7 },
+    { project_root: null },
+    { project_root: 'a'.repeat(4097) },
+    { project_root: '/tmp/bad\0path' },
+    { tags: 'alpha' },
+    { tags: ['a', 1] },
+    { tags: ['a', null] },
+    { tags: Array.from({ length: 17 }, (_, index) => `t${index}`) },
+    { tags: ['x'.repeat(65)] },
+    { tags: [''] },
+    { tags: ['ok', 'bad\0tag'] },
+  ];
+  for (const extra of invalid) {
+    const base = await fixture(t, (_req, res) => send(res, { skills: [{ ...skill('bad'), ...extra }] }));
+    const result = await scanSkillCatalog(base, 'fixture');
+    assert.equal(result.scan.status, 'invalid_response', JSON.stringify(extra));
+    assert.deepEqual(result.skills, []);
+  }
+});
+
+test('skill catalog accepts every visibilityScope value', async t => {
+  const base = await fixture(t, (_req, res) => send(res, { skills: ['project', 'shared', 'global'].map((visibilityScope, index) => ({
+    ...skill(`scope-${index}`), visibilityScope,
+  })) }));
+  const result = await scanSkillCatalog(base, 'fixture');
+  assert.equal(result.scan.status, 'ok');
+  assert.deepEqual(result.skills.map(item => item.visibilityScope), ['project', 'shared', 'global']);
+});

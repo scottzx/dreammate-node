@@ -20,6 +20,8 @@ export interface SkillSourceManagerOptions {
 
 export type SkillSourceOrigin = 'manual' | 'shared' | 'session-reader';
 export type SkillSourceScope = 'user' | 'system' | 'project';
+/** Phase B-1 §3.5 三级可见域：project（项目私有）/ shared（用户共享）/ global（内建系统）。 */
+export type SkillVisibilityScope = 'project' | 'shared' | 'global';
 
 export interface SkillDiscoveryResult {
   added: number;
@@ -41,6 +43,12 @@ export interface SkillSummary {
   revision: string;
   compatibility?: string;
   scope?: SkillSourceScope;
+  /** Phase B-1 §3.5 由 source 归属推导的规范三级可见域。 */
+  visibilityScope?: SkillVisibilityScope;
+  /** 仅 project 级 Skill 输出：经 realpath 规范化的项目根绝对路径。 */
+  project_root?: string;
+  /** SKILL.md frontmatter 的 tags（已清洗：trim、去重、1..64 字符、最多 16 个）。 */
+  tags?: string[];
 }
 
 export interface SkillSourceStatus {
@@ -55,6 +63,7 @@ export interface SkillSourceStatus {
   error?: string;
   origin: SkillSourceOrigin;
   scope?: SkillSourceScope;
+  project_root?: string;
 }
 
 export interface SkillCatalog {
@@ -73,6 +82,9 @@ export interface SkillReadResult {
   resources: { path: string; bytes: number }[];
   compatibility?: string;
   scope?: SkillSourceScope;
+  visibilityScope?: SkillVisibilityScope;
+  project_root?: string;
+  tags?: string[];
 }
 
 interface SourceConfig {
@@ -82,6 +94,8 @@ interface SourceConfig {
   project?: string;
   origin: SkillSourceOrigin;
   scope?: SkillSourceScope;
+  /** project 级来源的规范化根目录（manual project 与 session-reader project 都记录）。 */
+  project_root?: string;
 }
 interface FileEntry { path: string; absolute: string; bytes: number; digest?: string }
 interface LocatedSkill { summary: SkillSummary; directory: string; entry: string; files: FileEntry[] }
@@ -100,6 +114,8 @@ const MAX_FILE_BYTES = 20 * 1024 * 1024;
 const MAX_PACKAGE_BYTES = 32 * 1024 * 1024;
 const MAX_SOURCE_BYTES = 128 * 1024 * 1024;
 const MAX_FRONTMATTER_BYTES = 256 * 1024;
+const MAX_TAGS = 16;
+const MAX_TAG_LENGTH = 64;
 
 function object(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -116,7 +132,7 @@ function configOf(input: unknown, stored = false): SourceConfig {
   if (typeof input.name !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(input.name)) {
     failure('Skill source name must contain 1–64 letters, digits, underscores or hyphens');
   }
-  const fields = ['id', 'name', 'dir', 'project', ...(stored ? ['origin', 'scope'] : [])];
+  const fields = ['id', 'name', 'dir', 'project', ...(stored ? ['origin', 'scope', 'project_root'] : [])];
   if (Object.keys(input).some(key => !fields.includes(key))) failure('Unknown skill source field');
   const hasDir = input.dir !== undefined;
   const hasProject = input.project !== undefined;
@@ -130,9 +146,16 @@ function configOf(input: unknown, stored = false): SourceConfig {
   const origin = input.origin ?? 'manual';
   if (!['manual', 'shared', 'session-reader'].includes(String(origin))) failure('Invalid stored skill source origin');
   if (input.scope !== undefined && !['user', 'system', 'project'].includes(String(input.scope))) failure('Invalid stored skill source scope');
+  if (input.project_root !== undefined && (typeof input.project_root !== 'string' || !path.isAbsolute(input.project_root)
+    || input.project_root.includes('\0') || input.project_root.length > 4096)) failure('Invalid stored skill source project root');
+  if (input.project_root !== undefined && input.scope !== 'project' && !hasProject) failure('Only project skill sources can carry a project root');
   if (origin !== 'manual' && (input.scope === undefined || !hasDir)) failure('Automatic skill sources require a directory and scope');
+  // Manual `project` sources are project-scoped even though the manual API cannot set `scope` (see visibilityScopeOf).
+  const projectRoot = typeof input.project_root === 'string' ? realDirectory(input.project_root)
+    : hasProject ? realDirectory(expandedDirectory(value)) : undefined;
   return { id, name: input.name, ...(hasDir ? { dir: expandedDirectory(value) } : { project: expandedDirectory(value) }),
-    origin: origin as SkillSourceOrigin, ...(input.scope ? { scope: input.scope as SkillSourceScope } : {}) };
+    origin: origin as SkillSourceOrigin, ...(input.scope ? { scope: input.scope as SkillSourceScope } : {}),
+    ...(projectRoot ? { project_root: projectRoot } : {}) };
 }
 
 function inside(root: string, target: string): boolean {
@@ -147,6 +170,25 @@ function comparePaths(left: string, right: string): number {
 
 function realDirectory(directory: string): string {
   try { return fs.realpathSync(directory); } catch { return path.resolve(directory); }
+}
+
+/**
+ * Phase B-1 §3.5 三级可见域映射（保留旧 `scope` 字段不变）：
+ * - `scope: 'project'` 或带 `project`/`project_root` 归属的手动 project 源 → `project`
+ * - `scope: 'system'`（内建/系统目录）→ `global`
+ * - `scope: 'user'`（含 ~/.1agents/skill-manager/shared 等用户共享目录）以及未标 scope 的
+ *   手动普通目录（`SourceConfig` 的默认语义：无归属、对所有会话共享）→ `shared`
+ */
+function visibilityScopeOf(source: SourceConfig): SkillVisibilityScope {
+  if (source.scope === 'project' || source.project !== undefined || source.project_root !== undefined) return 'project';
+  if (source.scope === 'system') return 'global';
+  return 'shared';
+}
+
+/** 只有 project 级来源才带规范化的 project_root；其它级别绝不伪造。 */
+function projectRootOf(source: SourceConfig): string | undefined {
+  if (visibilityScopeOf(source) !== 'project') return undefined;
+  return source.project_root ?? (source.project ? realDirectory(source.project) : undefined);
 }
 
 function uniqueDiagnostics(diagnostics: SkillCatalog['diagnostics']): SkillCatalog['diagnostics'] {
@@ -217,6 +259,94 @@ function frontmatter(raw: string): Record<string, string> {
   return result;
 }
 
+/** Parse one tag scalar; invalid values are dropped rather than failing the whole skill. */
+function tagScalar(text: string): string | undefined {
+  const value = text.trim();
+  if (!value) return undefined;
+  if (value.startsWith('"')) {
+    const quoted = value.match(/^"(?:[^"\\]|\\.)*"/);
+    if (!quoted) return undefined;
+    try { const decoded = JSON.parse(quoted[0]) as unknown; return typeof decoded === 'string' ? decoded : undefined; }
+    catch { return undefined; }
+  }
+  if (value.startsWith("'")) {
+    const quoted = value.match(/^'((?:[^']|'')*)'/);
+    return quoted ? quoted[1]!.replace(/''/g, "'") : undefined;
+  }
+  return value.replace(/\s+#.*$/, '').trim() || undefined;
+}
+
+function splitFlowSequence(text: string): string[] | undefined {
+  const values: string[] = [];
+  let current = '';
+  let quote: string | undefined;
+  let escaped = false;
+  for (let index = 0; index < text.length; index++) {
+    const char = text[index]!;
+    if (quote) {
+      current += char;
+      if (quote === '"' && escaped) { escaped = false; continue; }
+      if (quote === '"' && char === '\\') { escaped = true; continue; }
+      if (quote === "'" && char === "'" && text[index + 1] === "'") { current += text[++index]!; continue; }
+      if (char === quote) quote = undefined;
+      continue;
+    }
+    if (char === '"' || char === "'") { quote = char; current += char; continue; }
+    if (char === ',') { values.push(current); current = ''; continue; }
+    current += char;
+  }
+  if (quote) return undefined;
+  values.push(current);
+  return values.map(tagScalar).filter((value): value is string => value !== undefined);
+}
+
+/**
+ * Phase B-1 §3.5：从 SKILL.md frontmatter 读取可选 tags。
+ * 支持 YAML 行内数组（tags: [a, b]）与多行块列表（tags:\n  - a）。
+ * 纯有界且宽松：任何非法或异常的 tags 形态都只返回 undefined，不影响其它摘要字段或整个扫描。
+ */
+function frontmatterTags(raw: string): string[] | undefined {
+  try {
+    const block = raw.replace(/^\uFEFF/, '').match(/^---\r?\n([\s\S]*?)\r?\n(?:---|\.\.\.)(?:\r?\n|$)/)?.[1];
+    if (block === undefined || Buffer.byteLength(block, 'utf8') > MAX_FRONTMATTER_BYTES) return undefined;
+    const lines = block.split(/\r?\n/);
+    let index = -1;
+    for (let i = 0; i < lines.length; i++) if (/^tags:(?:\s|$)/.test(lines[i]!)) { index = i; break; }
+    if (index < 0) return undefined;
+    const rest = lines[index]!.slice('tags:'.length).trim();
+    let candidates: string[] = [];
+    if (rest.startsWith('[')) {
+      let text = rest;
+      for (let i = index + 1; !text.includes(']') && i < lines.length; i++) text += ` ${lines[i]!.trim()}`;
+      const open = text.indexOf('[');
+      const close = text.lastIndexOf(']');
+      if (open < 0 || close < open) return undefined;
+      const parts = splitFlowSequence(text.slice(open + 1, close));
+      if (!parts) return undefined;
+      candidates = parts;
+    } else if (rest === '' || rest.startsWith('#')) {
+      for (let i = index + 1; i < lines.length; i++) {
+        const line = lines[i]!;
+        if (!line.trim()) continue;
+        const item = line.match(/^\s*-\s+(.*)$/);
+        if (!item) break;
+        const scalar = tagScalar(item[1]!);
+        if (scalar !== undefined) candidates.push(scalar);
+      }
+    } else return undefined;
+    const seen = new Set<string>();
+    const tags: string[] = [];
+    for (const candidate of candidates) {
+      const tag = candidate.trim();
+      if (tag.length < 1 || tag.length > MAX_TAG_LENGTH || seen.has(tag)) continue;
+      seen.add(tag);
+      tags.push(tag);
+      if (tags.length >= MAX_TAGS) break;
+    }
+    return tags.length ? tags : undefined;
+  } catch { return undefined; }
+}
+
 function readBounded(file: string): Buffer {
   const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
   try {
@@ -277,13 +407,17 @@ function packageAt(directory: string, source: SourceConfig, identity: string, bu
   const name = (data.name || path.basename(root)).trim();
   const description = (data.description ?? '').trim();
   const compatibility = data.compatibility?.trim();
+  const tags = frontmatterTags(raw);
   if (!name || name.length > 128) failure('Skill name must contain 1–128 characters');
   if (!description || description.length > 4096) failure('Skill description must contain 1–4096 characters');
   if (compatibility && compatibility.length > 1024) failure('Skill compatibility exceeds the 1024-character limit');
   const id = `${source.id}:${createHash('sha256').update(identity).digest('hex').slice(0, 20)}`;
+  const visibilityScope = visibilityScopeOf(source);
+  const projectRoot = projectRootOf(source);
   return {
     summary: { id, source_id: source.id, name, description, revision: hash.digest('hex'),
-      ...(compatibility ? { compatibility } : {}), ...(source.scope ? { scope: source.scope } : {}) },
+      ...(compatibility ? { compatibility } : {}), ...(source.scope ? { scope: source.scope } : {}),
+      visibilityScope, ...(projectRoot ? { project_root: projectRoot } : {}), ...(tags ? { tags } : {}) },
     directory: root, entry, files,
   };
 }
@@ -578,7 +712,8 @@ export class SkillSourceManager {
         continue;
       }
       const name = `auto-${candidate.scope}-${createHash('sha256').update(directory).digest('hex').slice(0, 20)}`;
-      const config: SourceConfig = { id: `skills-${name}`, name, dir: directory, origin: candidate.origin, scope: candidate.scope };
+      const config: SourceConfig = { id: `skills-${name}`, name, dir: directory, origin: candidate.origin, scope: candidate.scope,
+        ...(candidate.scope === 'project' && candidate.project ? { project_root: realDirectory(candidate.project) } : {}) };
       if (this.#sources.has(config.id)) {
         diagnostics.push({ source_id: 'discovery', error: 'An automatic skill source ID conflicts with an existing source; the existing source was preserved' });
         continue;

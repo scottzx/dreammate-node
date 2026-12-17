@@ -24,13 +24,22 @@ function summaries(data: Page, node: string): (SkillSummary & { node: string })[
       || typeof skill.description !== 'string' || !skill.description || skill.description.length > 4096
       || typeof skill.revision !== 'string' || !/^[a-f0-9]{64}$/.test(skill.revision)
       || (skill.scope !== undefined && !['user', 'system', 'project'].includes(String(skill.scope)))
-      || (skill.compatibility !== undefined && (typeof skill.compatibility !== 'string' || skill.compatibility.length > 1024))) {
+      || (skill.compatibility !== undefined && (typeof skill.compatibility !== 'string' || skill.compatibility.length > 1024))
+      || (skill.visibilityScope !== undefined
+        && (typeof skill.visibilityScope !== 'string' || !['project', 'shared', 'global'].includes(skill.visibilityScope)))
+      || (skill.project_root !== undefined && (typeof skill.project_root !== 'string' || !skill.project_root
+        || skill.project_root.length > 4096 || skill.project_root.includes('\0')))
+      || (skill.tags !== undefined && (!Array.isArray(skill.tags) || skill.tags.length > 16
+        || skill.tags.some(tag => typeof tag !== 'string' || !tag || tag.length > 64 || tag.includes('\0'))))) {
       throw new SyntaxError('Invalid skill summary');
     }
     return { id: skill.id, source_id: skill.source_id, name: skill.name, description: skill.description,
       revision: skill.revision, node,
       ...(skill.scope !== undefined ? { scope: skill.scope as SkillSummary['scope'] } : {}),
-      ...(typeof skill.compatibility === 'string' ? { compatibility: skill.compatibility } : {}) };
+      ...(typeof skill.compatibility === 'string' ? { compatibility: skill.compatibility } : {}),
+      ...(skill.visibilityScope !== undefined ? { visibilityScope: skill.visibilityScope as SkillSummary['visibilityScope'] } : {}),
+      ...(typeof skill.project_root === 'string' ? { project_root: skill.project_root } : {}),
+      ...(Array.isArray(skill.tags) ? { tags: [...(skill.tags as string[])] } : {}) };
   });
 }
 
