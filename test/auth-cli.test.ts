@@ -694,6 +694,137 @@ test('Codex TOML 回归：异常结构 fail-closed（重复 http_headers 不写�
   }
 });
 
+test('Codex TOML 回归：无关数组表 [[skills.config]] 原样保留并更新既有目标节', () => {
+  const skillBefore = [
+    '[[skills.config]]',
+    'name = "alpha"',
+    'path = "/opt/skills/alpha"',
+    'enabled = true',
+  ].join('\n');
+  const skillAfter = [
+    '[[skills.config]]',
+    'name = "beta"',
+    'path = "/opt/skills/beta"',
+  ].join('\n');
+  const tools = [
+    '[mcp_servers.dreammate-node.tools.search]',
+    'enabled = true',
+  ].join('\n');
+  const source = [
+    '[model]',
+    'name = "x"',
+    '',
+    skillBefore,
+    '',
+    '[mcp_servers.dreammate-node]',
+    'url = "http://old/mcp"',
+    'http_headers = { Authorization = "Bearer old" }',
+    '',
+    skillAfter,
+    '',
+    tools,
+    '',
+  ].join('\n');
+
+  const out = upsertCodexDreammateConfig(source, 'http://new/mcp', 'dmc_new');
+  assert.ok(out.includes(skillBefore), '前置无关数组表必须逐字保留');
+  assert.ok(out.includes(skillAfter), '后置无关数组表必须逐字保留');
+  assert.ok(out.includes(tools), '目标节的子表必须原样保留');
+  assert.equal(out.match(/\[\[skills\.config\]\]/g)?.length, 2, '无关数组表数量不得变化');
+  assert.ok(out.includes('url = "http://new/mcp"'));
+  assert.ok(out.includes('Authorization = "Bearer dmc_new"'));
+  assert.equal(out.includes('Bearer old'), false);
+
+  // 目标节缺少 http_headers 时，插入位置必须止于后续 [[skills.config]] 之前。
+  const noHeaders = [
+    '[mcp_servers.dreammate-node]',
+    'url = "http://old/mcp"',
+    '',
+    skillBefore,
+    '',
+  ].join('\n');
+  const inserted = upsertCodexDreammateConfig(noHeaders, 'http://new/mcp', 'dmc_new');
+  assert.ok(inserted.includes(skillBefore), '插入 http_headers 不得修改后续数组表');
+  assert.equal(inserted.match(/^http_headers\s*=/gm)?.length, 1);
+  const headerPos = inserted.indexOf('[mcp_servers.dreammate-node]');
+  const authPos = inserted.indexOf('http_headers = ');
+  const skillPos = inserted.indexOf('[[skills.config]]');
+  assert.ok(headerPos < authPos && authPos < skillPos, 'http_headers 应插入在目标节与数组表之间');
+
+  // 文件以目标节收尾且没有末尾换行时，也必须另起一行写入。
+  const noTrailingNewline = [
+    '[[skills.config]]',
+    'name = "alpha"',
+    '',
+    '[mcp_servers.dreammate-node]',
+    'url = "http://old/mcp"',
+  ].join('\n');
+  const eofOut = upsertCodexDreammateConfig(noTrailingNewline, 'http://new/mcp', 'dmc_new');
+  assert.ok(eofOut.includes('[[skills.config]]\nname = "alpha"'));
+  assert.ok(eofOut.includes('http_headers = { Authorization = "Bearer dmc_new" }'));
+  assert.equal(eofOut.includes('url = "http://old/mcp"http_headers'), false, '新行不得与上一行粘连');
+});
+
+test('Codex TOML 回归：无关数组表存在且无目标节时末尾追加成功', () => {
+  const first = [
+    '[[skills.config]]',
+    'name = "alpha"',
+    'path = "/opt/skills/alpha"',
+  ].join('\n');
+  const second = [
+    '[[skills.config]]',
+    'name = "beta"',
+    'path = "/opt/skills/beta"',
+    'enabled = false',
+  ].join('\n');
+  const source = [
+    '[model]',
+    'name = "x"',
+    '',
+    first,
+    '',
+    '[mcp_servers.other]',
+    'url = "http://other/mcp"',
+    '',
+    second,
+    '',
+  ].join('\n');
+
+  const out = upsertCodexDreammateConfig(source, 'http://new/mcp', 'dmc_new');
+  assert.ok(out.includes(first), '无关数组表必须逐字保留');
+  assert.ok(out.includes(second), '无关数组表必须逐字保留');
+  assert.ok(out.startsWith(source), '末尾追加不得改写既有内容');
+  assert.equal(out.match(/\[mcp_servers\.dreammate-node\]/g)?.length, 1, '只新增一个目标节');
+  assert.ok(out.includes('\n[mcp_servers.dreammate-node]\nurl = "http://new/mcp"'));
+  assert.ok(out.includes('http_headers = { Authorization = "Bearer dmc_new" }'));
+});
+
+test('Codex TOML 回归：与 mcp_servers 冲突的数组表仍 fail-closed 拒绝写入', () => {
+  const conflictingPaths = [
+    ['mcp_servers'],
+    ['mcp_servers', 'dreammate-node'],
+    ['mcp_servers', 'dreammate-node', 'http_headers'],
+  ];
+  for (const path of conflictingPaths) {
+    const header = `[[${path.join('.')}]]`;
+    const withTarget = [
+      header,
+      'name = "existing"',
+      '',
+      '[mcp_servers.dreammate-node]',
+      'url = "http://old/mcp"',
+      'http_headers = { Authorization = "Bearer old" }',
+      '',
+    ].join('\n');
+    assert.throws(() => upsertCodexDreammateConfig(withTarget, 'http://new/mcp', 'dmc_new'), /数组表/, `${header} 必须拒绝写入`);
+    assert.throws(
+      () => upsertCodexDreammateConfig(`${header}\nname = "existing"\n`, 'http://new/mcp', 'dmc_new'),
+      /数组表/,
+      `${header}（无目标节）必须拒绝写入`,
+    );
+  }
+});
+
 test('S4 回归：JSON 配置含无关大整数（9007199254740993）时精准写回不破坏字面量', () => {
   const source = [
     '{',

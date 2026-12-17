@@ -739,14 +739,27 @@ function replaceInlineHttpHeadersTable(text: string, assignment: TomlAssignmentI
   return `${text.slice(0, start)}{ ${updateInlineHttpHeaders(inner, authorization)} }${text.slice(end)}`;
 }
 
+/**
+ * 只有落在 mcp_servers / mcp_servers.dreammate-node 子树里的数组表才会改变目标配置的
+ * 结构语义（TOML 不允许同名表在表与数组表之间混用），必须 fail-closed 拒绝写入。
+ * 其他数组表（如 [[skills.config]]）与目标无关，原样保留即可。
+ */
+function conflictsWithDreammateArrayTable(path: readonly string[]): boolean {
+  if (path[0] !== 'mcp_servers') return false;
+  if (path.length === 1) return true;
+  return path[1] === 'dreammate-node';
+}
+
 /** 写入前自检：确认目标 section 的 http_headers 只有一种合法形态且 Authorization 已就位。 */
 function assertSafeCodexConfig(nextText: string, authorization: string): void {
   const analysis = analyzeToml(nextText);
   if (analysis.errors.length > 0) throw new Error(`Codex TOML 写入自检失败: ${analysis.errors.join('; ')}`);
-  if (analysis.records.some(record => record.arrayTable === true)) {
-    throw new Error('Codex TOML 写入自检失败: 不允许包含数组表 [[...]]，拒绝破坏数组表语义');
+  const conflictingArrayTable = analysis.records.find(record =>
+    record.arrayTable === true && conflictsWithDreammateArrayTable(record.path ?? []));
+  if (conflictingArrayTable) {
+    throw new Error(`Codex TOML 写入自检失败: 数组表 [[${conflictingArrayTable.path!.join('.')}]] 与 mcp_servers 冲突，拒绝破坏数组表语义`);
   }
-  const mains = analysis.sections.filter(section => samePath(section.path, ['mcp_servers', 'dreammate-node']));
+  const mains = analysis.sections.filter(section => !section.arrayTable && samePath(section.path, ['mcp_servers', 'dreammate-node']));
   if (mains.length !== 1) throw new Error('Codex TOML 写入自检失败: 目标 section 数量异常');
   const main = mains[0]!;
   const assignments = tomlAssignmentsInRange(analysis, main.headerIndex + 1, main.end);
@@ -755,7 +768,7 @@ function assertSafeCodexConfig(nextText: string, authorization: string): void {
   }
   const plain = assignments.filter(item => item.key === 'http_headers');
   const dotted = assignments.filter(item => item.key.startsWith('http_headers.'));
-  const subs = analysis.sections.filter(section => samePath(section.path, ['mcp_servers', 'dreammate-node', 'http_headers']));
+  const subs = analysis.sections.filter(section => !section.arrayTable && samePath(section.path, ['mcp_servers', 'dreammate-node', 'http_headers']));
   if (plain.length + subs.length + (dotted.length > 0 ? 1 : 0) !== 1) {
     throw new Error('Codex TOML 写入自检失败: http_headers 定义缺失或重复');
   }
@@ -798,6 +811,11 @@ function assertSafeCodexConfig(nextText: string, authorization: string): void {
   }
 }
 
+/** 在无换行结尾的文本末尾插入新行时，先补 '\n'，避免新行与上一行粘连。 */
+function insertionNewline(text: string, position: number): string {
+  return position >= text.length && text.length > 0 && !text.endsWith('\n') ? '\n' : '';
+}
+
 /**
  * 把 `[mcp_servers.dreammate-node]` 的 `http_headers.Authorization` 写成给定 Bearer 值。
  * 支持 inline table / 子表 / 点号键三种常见 TOML 结构；词法级扫描避免误改多行字符串里的
@@ -808,11 +826,13 @@ export function upsertCodexDreammateConfig(text: string, url: string, token: str
   const authorization = `Bearer ${token}`;
   const initial = analyzeToml(normalized);
   if (initial.errors.length > 0) throw new Error(`Codex TOML 解析失败: ${initial.errors.join('; ')}`);
-  if (initial.records.some(record => record.arrayTable === true)) {
-    throw new Error('Codex TOML 含 [[...]] 数组表，无法安全改写，拒绝写入');
+  const conflictingArrayTable = initial.records.find(record =>
+    record.arrayTable === true && conflictsWithDreammateArrayTable(record.path ?? []));
+  if (conflictingArrayTable) {
+    throw new Error(`Codex TOML 含与 mcp_servers 冲突的数组表 [[${conflictingArrayTable.path!.join('.')}]]，无法安全改写，拒绝写入`);
   }
 
-  const mainSections = initial.sections.filter(section => samePath(section.path, ['mcp_servers', 'dreammate-node']));
+  const mainSections = initial.sections.filter(section => !section.arrayTable && samePath(section.path, ['mcp_servers', 'dreammate-node']));
   if (mainSections.length > 1) throw new Error('Codex TOML 存在多个 [mcp_servers.dreammate-node] 节，无法安全定位');
   if (mainSections.length === 0) {
     let prefix = normalized;
@@ -827,7 +847,7 @@ export function upsertCodexDreammateConfig(text: string, url: string, token: str
 
   // 1) url：保留原行重写值；没有就插在节标题后。
   let analysis = analyzeToml(lines.join('\n'));
-  let main = analysis.sections.filter(section => samePath(section.path, ['mcp_servers', 'dreammate-node']))[0]!;
+  let main = analysis.sections.filter(section => !section.arrayTable && samePath(section.path, ['mcp_servers', 'dreammate-node']))[0]!;
   let assignments = tomlAssignmentsInRange(analysis, main.headerIndex + 1, main.end);
   const urlAssignment = assignments.find(item => item.key === 'url');
   if (urlAssignment) {
@@ -837,9 +857,9 @@ export function upsertCodexDreammateConfig(text: string, url: string, token: str
   else lines.splice(main.headerIndex + 1, 0, `url = ${tomlString(url)}`);
 
   analysis = analyzeToml(lines.join('\n'));
-  main = analysis.sections.filter(section => samePath(section.path, ['mcp_servers', 'dreammate-node']))[0]!;
+  main = analysis.sections.filter(section => !section.arrayTable && samePath(section.path, ['mcp_servers', 'dreammate-node']))[0]!;
   assignments = tomlAssignmentsInRange(analysis, main.headerIndex + 1, main.end);
-  const subs = analysis.sections.filter(section => samePath(section.path, ['mcp_servers', 'dreammate-node', 'http_headers']));
+  const subs = analysis.sections.filter(section => !section.arrayTable && samePath(section.path, ['mcp_servers', 'dreammate-node', 'http_headers']));
   const inlineAssignments = assignments.filter(item => item.key === 'http_headers');
   const dottedAssignments = assignments.filter(item => item.key.startsWith('http_headers.'));
 
@@ -873,7 +893,7 @@ export function upsertCodexDreammateConfig(text: string, url: string, token: str
       nextText = `${initialText.slice(0, start + auth.valueStart)}${tomlString(authorization)}${initialText.slice(start + auth.valueEnd)}`;
     } else {
       const insertAt = offsets.get(sub.headerIndex + 1) ?? initialText.length;
-      nextText = `${initialText.slice(0, insertAt)}Authorization = ${tomlString(authorization)}\n${initialText.slice(insertAt)}`;
+      nextText = `${initialText.slice(0, insertAt)}${insertionNewline(initialText, insertAt)}Authorization = ${tomlString(authorization)}\n${initialText.slice(insertAt)}`;
     }
   } else if (inlineAssignments.length === 1) {
     const inline = inlineAssignments[0]!;
@@ -886,14 +906,14 @@ export function upsertCodexDreammateConfig(text: string, url: string, token: str
     } else {
       const last = dottedAssignments.reduce((left, right) => right.lineIndex > left.lineIndex ? right : left);
       const insertAt = offsets.get(last.lineIndex + 1) ?? initialText.length;
-      nextText = `${initialText.slice(0, insertAt)}${last.indent}http_headers.Authorization = ${tomlString(authorization)}\n${initialText.slice(insertAt)}`;
+      nextText = `${initialText.slice(0, insertAt)}${insertionNewline(initialText, insertAt)}${last.indent}http_headers.Authorization = ${tomlString(authorization)}\n${initialText.slice(insertAt)}`;
     }
   } else {
     // 没有 http_headers：插入到本节最后一行有效内容之后。
     let insertAt = main.end;
     while (insertAt - 1 > main.headerIndex && lines[insertAt - 1]!.trim() === '') insertAt -= 1;
     const pos = offsets.get(insertAt) ?? initialText.length;
-    nextText = `${initialText.slice(0, pos)}http_headers = { Authorization = ${tomlString(authorization)} }\n${initialText.slice(pos)}`;
+    nextText = `${initialText.slice(0, pos)}${insertionNewline(initialText, pos)}http_headers = { Authorization = ${tomlString(authorization)} }\n${initialText.slice(pos)}`;
   }
 
   if (nextText === undefined) nextText = lines.join('\n');
