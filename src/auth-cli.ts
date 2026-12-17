@@ -668,8 +668,8 @@ function updateInlineHttpHeaders(inner: string, authorization: string | undefine
     const key = keyParts.join('.').toLowerCase();
     if (keys.has(key)) throw new Error(`Codex TOML inline table 存在重复键: ${keyParts.join('.')}`);
     keys.add(key);
-    if (key === 'authorization') {
-      next.push(`${rawKey} = ${tomlString(authorization ?? '')}`);
+    if (key === 'authorization' && authorization !== undefined) {
+      next.push(`${rawKey} = ${tomlString(authorization)}`);
       found = true;
     } else {
       const value = entry.slice(equals + 1).trim();
@@ -1286,10 +1286,9 @@ async function replaceActiveClientToken(
     const nowMs = Date.now();
     if (expiresMs <= nowMs) throw new Error('旧 Token 已过期，拒绝将限时 Token 改签或改为永不过期');
     const remainingSec = Math.floor((expiresMs - nowMs) / 1000);
-    const lifetimeSec = Math.round((expiresMs - createdMs) / 1000);
-    // 不足一分钟的限时凭据沿用原生命周期，避免 max(60, remaining) 造成提权。
-    body.ttlSec = Math.min(LONG_LIVED_TOKEN_MAX_TTL_SEC, expiresMs - nowMs < 60_000
-      ? lifetimeSec : Math.max(60, remainingSec));
+    // 不足一分钟的限时凭据沿用剩余秒数（至少 1 秒），绝不回到完整生命周期造成提权。
+    body.ttlSec = Math.min(LONG_LIVED_TOKEN_MAX_TTL_SEC,
+      expiresMs - nowMs < 60_000 ? Math.max(1, remainingSec) : Math.max(60, remainingSec));
   }
   const issued = await controlFetch(context, 'POST', '/auth/tokens', body) as { token: string; jti: string; token_hint: string; expires_at?: string | null };
   if (!issued || typeof issued.token !== 'string' || !issued.token) throw new Error('控制面未返回 Token');

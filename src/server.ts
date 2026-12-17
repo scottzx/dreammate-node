@@ -137,6 +137,11 @@ function isRemotePhaseBCredential(record: TokenRecord | undefined): boolean {
   return record.tokenType === 'client' && record.claims.clientKind === 'external';
 }
 
+/** 公网来源携带的 Phase B 凭据形态：即使本机不认识，也必须进入统一鉴权拿精确 TOKEN_*。 */
+function isPhaseBPresentedCredential(token: string): boolean {
+  return /^dm[csit]_/.test(token);
+}
+
 /** Large vectors and skill catalogs negotiate compression with the same JSON schema. */
 async function compressedJson(req: http.IncomingMessage, res: http.ServerResponse, body: unknown) {
   const compact = Buffer.from(JSON.stringify(body));
@@ -728,15 +733,20 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
             // 一律交给后续 Phase B 统一鉴权判定，不能被旧的 dmk_ 公网 token 检查抢先拒绝。
             // S2：过期 / 已吊销的外部凭据也必须进入这条分支 —— 返回精确的 401
             // TOKEN_EXPIRED / TOKEN_REVOKED，并在审计里落下完整的 jti/clientId/sessionId/jobId/attemptId。
-            let phaseBExternal = false;
+            let phaseBCredential = false;
+            let validRemotePhaseB = false;
             if (!local && !snapshot.corrupt && snapshot.public_access.enabled && presented) {
-              const candidate = authStore?.verifyDataToken(presented);
-              // 有效凭据取 record；过期 / 已吊销取 matchedRecord（两者都是「本机签发的凭据」）。
-              const record = candidate?.ok ? candidate.record : candidate?.matchedRecord;
-              phaseBExternal = isRemotePhaseBCredential(record);
+              if (isPhaseBPresentedCredential(presented)) {
+                const candidate = authStore?.verifyDataToken(presented);
+                validRemotePhaseB = Boolean(candidate?.ok && isRemotePhaseBCredential(candidate.record));
+                // 有效 remote 与所有验不过的凭据都交给 Phase B 统一鉴权；
+                // 有效本机 dmc_ 仍受旧公网门约束，不能从公网使用。
+                phaseBCredential = validRemotePhaseB || !candidate?.ok;
+              }
             }
-            if (phaseBExternal) {
-              authorized = true;
+            if (phaseBCredential) {
+              // S2/Fix-R3：绝不因 !candidate.ok 而授权；仅跳过旧的 dmk_ 公网门。
+              if (validRemotePhaseB) authorized = true;
             } else {
               const decision = decidePublicAccess({
                 isLoopback: local,
@@ -758,10 +768,11 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
         }
 
         // ---- Phase B-1 统一 Bearer Token 鉴权中间件（§3.3 / §3.4 / §8.1）----
-        // 除 GET /health 外，:36908 全部路由（含 POST /mcp）都先过这里。
+        // 除无 Bearer 的 GET /health 外，:36908 全部路由（含 POST /mcp）都先过这里；
+        // 公网携带 Phase B 凭据访问 /health 也必须走精确 TOKEN_* 拒签，不能返回 200。
         const authMode: AuthMode = authStore ? authStore.getMode() : 'audit';
         let authContext: AuthContext | undefined;
-        if (authStore && pathname !== '/health') {
+        if (authStore && (pathname !== '/health' || (!local && presented))) {
           // tokens.json 损坏时绝不当空状态、绝不降级：数据面一律 fail-closed（401 TOKEN_INVALID）。
           const corruption = authStore.getTokensCorruption();
           if (corruption.corrupt) {

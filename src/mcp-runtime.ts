@@ -9,8 +9,8 @@ export async function reloadMcpHandlers(server: Server, options: McpOptions = {}
   const retrieval = new URL(import.meta.url.endsWith('.ts') ? './tool-search.ts' : './tool-search.js', import.meta.url);
   url.searchParams.set('build', `${fs.statSync(url).mtimeMs}:${fs.statSync(retrieval).mtimeMs}`);
   const current = await import(url.href) as typeof import('./mcp.js');
-  if (!Array.isArray(current.MCP_TOOLS) || typeof current.callDreammateTool !== 'function') throw new Error('Invalid MCP runtime');
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: current.MCP_TOOLS }));
+  if (typeof current.visibleMcpTools !== 'function' || typeof current.callDreammateTool !== 'function') throw new Error('Invalid MCP runtime');
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: current.visibleMcpTools(options) }));
   server.setRequestHandler(CallToolRequestSchema, async request =>
     current.callDreammateTool(request.params.name, request.params.arguments ?? {}, options));
 }

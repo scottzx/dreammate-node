@@ -487,6 +487,19 @@ test('JSON 配置保留字段 / Codex TOML 三种 http_headers 结构（inline�
   assert.ok(created.includes('http_headers = { Authorization = "Bearer dmc_new" }'));
 });
 
+test('Codex TOML 回归：嵌套 inline table 的 authorization 不被递归覆写', () => {
+  const source = [
+    '[mcp_servers.dreammate-node]',
+    'url = "http://old/mcp"',
+    'http_headers = { proxy = { Authorization = "Bearer nested" }, Authorization = "Bearer old" }',
+    '',
+  ].join('\n');
+  const out = upsertCodexDreammateConfig(source, 'http://new/mcp', 'dmc_new');
+  assert.ok(out.includes('proxy = { Authorization = "Bearer nested" }'), '嵌套 authorization 必须逐字保留');
+  assert.ok(out.includes('Authorization = "Bearer dmc_new"'), '顶层 authorization 仍应更新');
+  assert.ok(!out.includes('Bearer old'), '旧顶层 Token 不得残留');
+});
+
 // ---------------------------------------------------------------------------
 // Phase B-1 Fix-3 回归：M12 TOML 词法级编辑 / S4 JSON 精准写回 / rotate 预检
 // ---------------------------------------------------------------------------
@@ -869,6 +882,35 @@ test('auth sync-clients --rotate 保留限时 dmc_ 的 TTL，不将有效凭据�
   }
 });
 
+test('auth sync-clients --rotate 剩余不足 60s 时沿用剩余 TTL，不扩回完整生命周期', async () => {
+  const env = await startControl();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dreammate-auth-cli-short-ttl-'));
+  try {
+    writeFile(path.join(home, '.codex', 'config.toml'), '[mcp_servers.dreammate-node]\nurl = "http://127.0.0.1:36908/mcp"\n');
+    // 用过去时钟签发 3600s 凭据，使真实当前时间只剩约 30s，而 created_at 仍是 1 小时前。
+    const pastStore = new AuthStore({ authDir: env.authDir, now: () => Date.now() - 3_570_000 });
+    const oldToken = pastStore.issueToken({
+      tokenType: 'client', claims: { clientId: 'codex-cli', clientKind: 'local-ide', issuer: 'test' },
+      scope: { profile: 'restricted', allowedServices: ['svc-a'] }, ttlSec: 3600,
+    }).token;
+    writeFile(path.join(env.authDir, 'clients', 'codex-cli.token'), `${oldToken}\n`);
+    const oldRecord = env.store.listTokens({ tokenType: 'client', clientId: 'codex-cli' })[0]!;
+    const remainingMs = Date.parse(oldRecord.expires_at!) - Date.now();
+    assert.ok(remainingMs > 0 && remainingMs < 60_000, `夹具剩余时间应小于 60s（实际 ${remainingMs}ms）`);
+
+    const rotated = await runAuth(withCommon(env, ['sync-clients', '--home', home, '--rotate', '--clients', 'codex']));
+    assert.equal(rotated.code, 0, rotated.stderr);
+    const newRecord = env.store.listTokens({ tokenType: 'client', clientId: 'codex-cli' })[0]!;
+    const newTtlMs = Date.parse(newRecord.expires_at!) - Date.parse(newRecord.created_at);
+    assert.ok(newTtlMs <= 60_000, `剩余不足 60s 时不得扩回完整生命周期（实际 ${newTtlMs}ms）`);
+    assert.ok(Date.parse(newRecord.expires_at!) <= Date.parse(oldRecord.expires_at!) + 2000,
+      '新 Token 不得晚于旧 Token 的到期边界');
+  } finally {
+    await env.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('auth sync-clients fresh-issue：本地 Token 先写，配置未落盘时不吊销已写入的新 Token；失败结果明确', async () => {
   const env = await startControl();
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dreammate-auth-cli-commit-'));
@@ -1002,6 +1044,7 @@ test('access status 自动带 dmi_ 通过 :36910 鉴权；缺 dmi_ 时 401 失�
 
 interface StrictAgentEnv {
   base: string;
+  authDir: string;
   store: AuthStore;
   close: () => Promise<void>;
 }
@@ -1015,7 +1058,7 @@ async function startStrictAgent(): Promise<StrictAgentEnv> {
   await new Promise<void>(resolve => agent.server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${(agent.server.address() as AddressInfo).port}`;
   return {
-    base, store,
+    base, authDir: dir, store,
     close: async () => {
       await new Promise<void>(resolve => { agent.server.close(() => resolve()); agent.server.closeAllConnections(); });
       await agent.mcpSources.stop();
@@ -1041,7 +1084,7 @@ test('stdio MCP：McpOptions.authToken 透传 Bearer 到本机 :36908（strict �
       scope: { profile: 'trusted-full' },
     });
 
-    const ok = await withInMemoryMcp({ agentUrl: agent.base, authToken: issued.token }, client =>
+    const ok = await withInMemoryMcp({ agentUrl: agent.base, authToken: issued.token, authStore: agent.store }, client =>
       client.callTool({ name: 'dreammate_list_services', arguments: {} }));
     assert.notEqual(ok.isError, true, '带 authToken 的 strict 请求应成功');
 
@@ -1072,13 +1115,15 @@ test('远端节点绝不泄露本机 dmc_（authToken 只附给同 origin 回环
       scope: { profile: 'trusted-full' },
     });
     await callDreammateTool('dreammate_list_services', { node: 'remote-x' }, {
-      agentUrl: agent.base, nodeDirectory: directory, authToken: issued.token,
+      agentUrl: agent.base, nodeDirectory: directory, authToken: issued.token, authStore: agent.store,
     });
     assert.ok(seen.length > 0, '远端节点确实收到请求');
     for (const headers of seen) assert.equal(headers.authorization, undefined, '远端节点不得收到 Authorization');
 
     // 同一 authToken 对本机是附带的（对照）。
-    const local = await callDreammateTool('dreammate_list_services', {}, { agentUrl: agent.base, authToken: issued.token });
+    const local = await callDreammateTool('dreammate_list_services', {}, {
+      agentUrl: agent.base, authToken: issued.token, authStore: agent.store,
+    });
     assert.notEqual(local.isError, true);
   } finally {
     await new Promise<void>(resolve => { remote.close(() => resolve()); remote.closeAllConnections(); });
@@ -1096,6 +1141,7 @@ test('runMcpServer（stdio）自动读 DREAMMATE_MCP_TOKEN → strict :36908 成
     });
     const childEnv = Object.fromEntries(Object.entries(process.env).filter(([, value]) => value !== undefined)) as Record<string, string>;
     childEnv.HOME = home;
+    childEnv.DREAMMATE_AUTH_DIR = agent.authDir;
     childEnv.DREAMMATE_MCP_TOKEN = issued.token;
     childEnv.TSX_DISABLE_CACHE = '1';
     delete childEnv.DREAMMATE_ISSUER_TOKEN;

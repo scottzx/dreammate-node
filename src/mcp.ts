@@ -94,6 +94,11 @@ export interface McpOptions {
   authDir?: string;
   /** stdio 模式本地验证 authToken 失败时的 TOKEN_* 错误（fail-closed，禁止执行）。 */
   authTokenError?: { errorCode: 'TOKEN_INVALID' | 'TOKEN_EXPIRED' | 'TOKEN_REVOKED'; reason: string };
+  /**
+   * 内部状态：携带了合法形态的 authToken，但本机既验不过也不能证明由本机签发。
+   * 远端网关可能认得它，所以不伪造 TOKEN_*；但所有本地执行面必须 fail-closed。
+   */
+  unverifiedAuthToken?: boolean;
 }
 
 /** 运行时鉴权用的本机 AuthStore 缓存（按认证根目录复用；Token 记录每次都从磁盘重读）。 */
@@ -163,21 +168,23 @@ function resolveRuntimeAuth(options: McpOptions): McpOptions {
     // 本机就是签发方：它不认识的凭据一律按非法处理，绝不静默放行。
     return { ...options, authContext: undefined, authTokenError: { errorCode: 'TOKEN_INVALID', reason: verified.reason } };
   }
-  // 本机不认识的合法形态 Token：本地不臆断，交给目标网关判定。
-  return { ...options, authContext: undefined, authTokenError: undefined };
+  // 本机不认识的合法形态 Token：本地不臆断并禁用所有本地执行面；交给目标网关按自己的鉴权判定。
+  return { ...options, authContext: undefined, authTokenError: undefined, unverifiedAuthToken: true };
 }
 
 /**
- * 本机是否是这个 Token 的签发方：
- * - 显式注入的 AuthStore 一定是签发方（调用方亲手把签发记录交给本进程）。
- * - 显式给出的认证根目录只有在确有签发记录时才算签发方（空目录不冤枉任何凭据）。
- * - 隐式默认目录只作「认不认识」的参考，绝不据此判定别人的凭据非法。
+ * 本机是否是这个 Token 的签发方：只有回环入口且确有本机签发记录时才成立。
+ * 省略 authDir 时运行时 store 仍指向 defaultAuthDir()；空目录不冤枉任何凭据。
  */
 function isLocalTokenAuthority(store: AuthStore, options: McpOptions): boolean {
-  if (options.authStore) return true;
+  if (!isLoopbackGatewayUrl(options.agentUrl ?? DEFAULT_AGENT_URL)) return false;
+  // 省略 authDir 时 runtimeAuthStore() 仍解析到默认目录，本机有记录就必须权威验签。
+  try {
+    if (store.listTokens({ includeRevoked: true }).length > 0) return true;
+  } catch { /* 单份状态损坏不直接放行；继续检查显式目录 */ }
   if (!options.authDir) return false;
-  try { return store.listTokens({ includeRevoked: true }).length > 0; }
-  catch { return true; }
+  try { return new AuthStore({ authDir: options.authDir }).listTokens({ includeRevoked: true }).length > 0; }
+  catch { return false; }
 }
 
 const DEFAULT_AGENT_URL = `http://127.0.0.1:${DEFAULT_PORTS['node-agent']}`;
@@ -374,17 +381,49 @@ async function discoverTargets(agentUrl: string, node: string | undefined, optio
     // 省略 node：只查本机网关（Scope 不允许本机时一个目标都不扫）。
     targets = localAllowed ? [{ url: agentUrl, name: 'local' }] : [];
   } else {
-    // 点名访问：节点身份要向目标网关查清才知道，交给结果侧的 Scope 判定（不在这里臆断）。
+    // 点名访问：显式远端 node（含完整 URL、IP 或主机名）先过 Scope 硬边界；
+    // 越权直接不发网络请求，不能靠目标网关响应来间接探测可达性。
+    const normalized = normalizedNodeName(node);
+    const explicitRemoteNode = node !== '@client' && normalized !== 'localhost';
+    // allowedNodes 只含本机别名时，任何显式远端目标都在发请求前拒绝；
+    // 已开放远端 Scope 时保留按节点名/URL 点名的旧能力，由结果侧继续做服务级裁剪。
+    if (scope && explicitRemoteNode && !evaluateNodeAccess(scope, normalized).allow
+      && !scopeAllowsRemoteNodes(scope)) {
+      return {
+        targets: [],
+        discovery: { status: 'ok', scope: 'scope_denied', error: `节点 ${normalized} 不在 allowedNodes 白名单` },
+      };
+    }
     targets = [{ url: await resolveNodeBaseUrl(agentUrl, node, options.nodeDirectory, options), name: node || 'local' }];
   }
   return { targets, discovery };
 }
 
 async function discoverServices(agentUrl: string, node: string | undefined, options: McpOptions) {
+  if (options.unverifiedAuthToken && node === '@client') {
+    const scan: NodeScan = { node: '@client', url: 'client-private:', status: 'unsupported',
+      checked_at: new Date().toISOString(), error: 'TOKEN_INVALID: 未验证的 authToken 不能访问私有 MCP' };
+    return {
+      services: [],
+      evidence: { scope: '@client', partial: false,
+        discovery: { status: 'ok', scope: 'unverified_auth_token', error: undefined },
+        scans: [scan] },
+      allFailed: true,
+      scopeDenied: undefined,
+    };
+  }
   const { targets, discovery } = node === '@client' ? { targets: [], discovery: { status: 'ok' } }
     : await discoverTargets(agentUrl, node, options);
+  if (discovery.scope === 'scope_denied') {
+    return {
+      services: [],
+      evidence: { scope: node || 'local', partial: false, discovery, scans: [] },
+      allFailed: false,
+      scopeDenied: discovery.error,
+    };
+  }
   const batches = await Promise.all(targets.map(t => scanServices(t.url, t.name, options, agentUrl)));
-  if (node === undefined || node === 'all' || node === '@client') {
+  if (!options.unverifiedAuthToken && (node === undefined || node === 'all' || node === '@client')) {
     if (options.privateMcpSources) batches.push({
       scan: { node: '@client', url: 'client-private:', status: 'ok', checked_at: new Date().toISOString() },
       services: options.privateMcpSources.list().map(service => ({ ...service,
@@ -403,6 +442,7 @@ async function discoverServices(agentUrl: string, node: string | undefined, opti
       scans,
     },
     allFailed: scans.length === 0 || scans.every(s => s.status !== 'ok'),
+    scopeDenied: undefined,
   };
 }
 
@@ -944,7 +984,7 @@ export function visibleMcpTools(options: McpOptions = {}): typeof MCP_TOOLS {
 /** 已完成鉴权解析的可见工具清单（避免同一请求里重复校验 Token）。 */
 function visibleToolsFor(resolved: McpOptions): typeof MCP_TOOLS {
   // authToken 存在但本地验不出来：fail-closed，不暴露任何工具。
-  if (resolved.authTokenError) return [];
+  if (resolved.authTokenError || resolved.unverifiedAuthToken) return [];
   const base = structurallyVisibleMcpTools(resolved);
   const scope = scopeOf(resolved);
   const context = resolved.authContext;
@@ -968,7 +1008,7 @@ export function createMcpServer(options: McpOptions = {}): Server {
   server.setRequestHandler(ListToolsRequestSchema, async () => {
     // M5：每次 tools/list 都实时重验 authToken（吊销 / 过期立即清空工具列表）。
     const runtime = resolveRuntimeAuth(options);
-    if (runtime.authTokenError) return { tools: [] };
+    if (runtime.authTokenError || runtime.unverifiedAuthToken) return { tools: [] };
     return { tools: visibleToolsFor(runtime) };
   });
 
@@ -1100,10 +1140,10 @@ export async function callDreammateTool(
   options: McpOptions = {},
 ): Promise<CallToolResult> {
   options = resolveRuntimeAuth(options);
-  if (options.authTokenError) {
+  if (options.authTokenError || options.unverifiedAuthToken) {
     return jsonResult({
-      error_code: options.authTokenError.errorCode,
-      error: options.authTokenError.reason,
+      error_code: options.authTokenError?.errorCode ?? 'TOKEN_INVALID',
+      error: options.authTokenError?.reason ?? 'authToken 未完成本机验签，本地执行面禁止调用',
       decision: 'deny',
     }, true);
   }
@@ -1145,7 +1185,8 @@ export async function callDreammateTool(
   const deniedCode = result && typeof result === 'object'
     ? (result.structuredContent as { error_code?: unknown } | undefined)?.error_code
     : undefined;
-  emitAudit(deniedCode === 'SCOPE_DENIED' ? 'deny' : 'allow', deniedCode === 'SCOPE_DENIED' ? 'SCOPE_DENIED' : null);
+  emitAudit(deniedCode === 'SCOPE_DENIED' || deniedCode === 'TOKEN_INVALID' ? 'deny' : 'allow',
+    typeof deniedCode === 'string' ? deniedCode : null);
   return result;
 }
 
@@ -1370,8 +1411,9 @@ async function callDreammateToolInternal(
         const searchArgs = { ...args, limit: args.limit ?? 15, max_chars: args.max_chars ?? 12000 };
         parsePageOptions(searchArgs);
         const node = (args.node as string | undefined) ?? 'all';
-        const found = await discoverServices(agentUrl, node, options);
         const searchScope = scopeOf(options);
+        const found = await discoverServices(agentUrl, node, options);
+        if (found.scopeDenied) return scopeDeniedResult(found.scopeDenied);
         const scopedServices = searchScope ? filterServicesForScope(found.services, searchScope, agentUrl) : found.services;
         const embeddingProviders = discoverEmbeddingProviders(scopedServices, options.embeddingModel ?? process.env.DREAMMATE_EMBEDDING_MODEL);
         const result = await searchTools(scopedServices, searchArgs, { ...options, embeddingProviders, responseBase: {
@@ -1384,10 +1426,11 @@ async function callDreammateToolInternal(
       if (name === 'dreammate_list_services' || name === 'dreammate_list_capabilities') {
         parsePageOptions(args, { limit: 10 });
         const node = args.node as string | undefined;
+        const listScope = scopeOf(options);
         const keyword = typeof args.keyword === 'string' ? args.keyword.toLowerCase().trim() : '';
         const kind = args.kind as string | undefined;
         const found = await discoverServices(agentUrl, node, options);
-        const listScope = scopeOf(options);
+        if (found.scopeDenied) return scopeDeniedResult(found.scopeDenied);
         const scopedServices = listScope ? filterServicesForScope(found.services, listScope, agentUrl) : found.services;
         const matches = (value: unknown) => typeof value === 'string' && value.toLowerCase().includes(keyword);
         const services = scopedServices.filter(s => (args.include_disabled === true || s.metadata?.enabled !== false)
@@ -1490,6 +1533,11 @@ async function callDreammateToolInternal(
 
           service = (await res.json()) as RegisteredService;
         }
+        const scopedService = inspectScope ? pruneServiceForScope(service, inspectScope, agentUrl) : undefined;
+        if (inspectScope && !scopedService) {
+          return scopeDeniedResult(`服务 ${serviceId} 不在 allowedServices 白名单`);
+        }
+        if (scopedService) service = scopedService;
         const skillsMap = extractSkillsMap(service);
         if (inspectScope) {
           if (method) {

@@ -417,19 +417,15 @@ export class DreammateSessionAuthService {
       }
       const tokens = { ...(onDisk?.tokens ?? {}) };
       for (const sessionId of this.deletedSessions) delete tokens[sessionId];
-      const applied = new Map();
       for (const [sessionId, cached] of this.modifiedSessions) {
         if (!cached || typeof cached.jti !== 'string' || typeof cached.token !== 'string') {
           delete tokens[sessionId];
         } else {
           const copy = { sessionId, jti: cached.jti, token: cached.token };
           tokens[sessionId] = copy;
-          applied.set(sessionId, copy);
         }
       }
-      // 未改动的磁盘条目用原 JSON 文本写入（不改变其它字段的编码或大数精度）。
-      const stale = onDisk ? this.#renderIncrementalCache(onDisk.tokens, tokens) : undefined;
-      // 落盘必须含 accessUrl（即使原缓存文件为坏旧版本）；按最终 tokens 重新序列化，避免 stale 渲染缺字段或错位。
+      // 落盘必须含 accessUrl（即使原缓存文件为坏旧版本）；按最终 tokens 完整序列化。
       const payload = JSON.stringify({ version: 1, accessUrl: this.accessUrl, tokens });
       temporary = `${file}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
       fs.writeFileSync(temporary, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
@@ -457,30 +453,6 @@ export class DreammateSessionAuthService {
   #recordCacheDelete(sessionId) {
     this.modifiedSessions.delete(sessionId);
     this.deletedSessions.add(sessionId);
-  }
-
-  #renderIncrementalCache(original, merged) {
-    const write = (value) => {
-      if (value === undefined) return 'null';
-      if (value === null || typeof value !== 'object') return JSON.stringify(value);
-      if (Array.isArray(value)) return `[${value.map(write).join(',')}]`;
-      return `{${Object.entries(value).map(([key, item]) => `${JSON.stringify(key)}:${write(item)}`).join(',')}}`;
-    };
-    const keys = Object.keys(merged);
-    const oldKeys = Object.keys(original);
-      const rendered = keys.map(key => {
-        const after = merged[key];
-        const before = original[key];
-        if (!oldKeys.includes(key)) return `${JSON.stringify(key)}:${write(after)}`;
-        const matching = after?.sessionId === key && before?.sessionId === key
-        && Object.keys(after).length === Object.keys(before).length
-        && Object.keys(after).every(name => name in before && JSON.stringify(after[name]) === JSON.stringify(before[name]));
-      if (matching) return JSON.stringify(key);
-      return `${JSON.stringify(key)}:${write(after)}`;
-    });
-    // 原始 token 记录以 JSON 字符串作为键；数值键可能被 JS 重排，此情形回退整份序列化。
-    if (oldKeys.some(key => /^\d+$/.test(key))) return undefined;
-    return `{"version":1,"accessUrl":${JSON.stringify(this.accessUrl)},"tokens":{${rendered.join(',')}}}`;
   }
 
   #forgetCachedSession(sessionId) {
