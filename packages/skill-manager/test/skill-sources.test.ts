@@ -285,3 +285,24 @@ test('validates source inputs, rejects duplicate names and reports unknown IDs',
   await manager.remove('skills-valid');
   assert.deepEqual(await manager.list(), []);
 });
+
+test('M7: a project source whose skill directory escapes realpath(project_root) is skipped', async t => {
+  const dir = fixture(t);
+  const project = path.join(dir, 'project-a');
+  const other = path.join(dir, 'project-b');
+  skill(path.join(other, '.agents', 'skills', 'secret'), 'secret');
+  fs.mkdirSync(project, { recursive: true });
+  const storagePath = path.join(dir, 'skill-sources.json');
+  fs.writeFileSync(storagePath, JSON.stringify({
+    version: 1,
+    sources: [{
+      id: 'skills-poison', name: 'poison', dir: path.join(other, '.agents', 'skills'),
+      origin: 'session-reader', scope: 'project', project_root: fs.realpathSync(project),
+    }],
+  }));
+  const manager = new SkillSourceManager({ storagePath });
+  const catalog = await manager.catalog();
+  assert.equal(catalog.skills.some(item => item.name === 'secret'), false,
+    'project_root 之外的 Skill 目录不得以原项目归属发布');
+  assert.ok(catalog.diagnostics.some(item => /leaves its project root/.test(item.error)));
+});

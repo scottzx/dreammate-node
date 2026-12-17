@@ -47,6 +47,7 @@ export async function startAuthHarness(t, options = {}) {
   await new Promise(resolve => agent.server.listen(0, '127.0.0.1', resolve));
   const controlUrl = `http://127.0.0.1:${control.port}`;
   const dataUrl = `http://127.0.0.1:${agent.server.address().port}`;
+  const tokenCachePath = path.join(dir, 'dsh-session-tokens.json');
 
   t.after(async () => {
     await new Promise(resolve => {
@@ -58,5 +59,5 @@ export async function startAuthHarness(t, options = {}) {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  return { src, dir, store, issuerToken, controlUrl, dataUrl, registry, agent, close: async () => undefined };
+  return { src, dir, store, issuerToken, controlUrl, dataUrl, tokenCachePath, registry, agent, close: async () => undefined };
 }

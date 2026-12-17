@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -253,7 +254,7 @@ test('oneagentsAcpMcp.resolve(context) 为 L3 jobId 签发 dmt_：read-only 硬�
   t.after(() => ctx.dispose());
   await plugin.apply(ctx, {
     serviceUrl: h.dataUrl, accessUrl: h.controlUrl, issuerToken: h.issuerToken,
-    serviceMode: 'external', acpMcpTransport: 'http',
+    serviceMode: 'external', acpMcpTransport: 'http', sessionTokenCachePath: h.tokenCachePath,
   });
 
   const provider = registry.providers.get('dreammate-node');
@@ -295,6 +296,7 @@ test('oneagentsAcpMcp.resolve(context)：stdio 注入 DREAMMATE_MCP_TOKEN；无 
   t.after(() => ctx.dispose());
   await plugin.apply(ctx, {
     serviceUrl: h.dataUrl, accessUrl: h.controlUrl, issuerToken: h.issuerToken, serviceMode: 'external',
+    sessionTokenCachePath: h.tokenCachePath,
   });
   const provider = registry.providers.get('dreammate-node');
 
@@ -329,4 +331,87 @@ test('oneagentsAcpMcp.resolve(context)：stdio 注入 DREAMMATE_MCP_TOKEN；无 
   const second = await provider.resolve(acpContext);
   assert.equal(second.env.find(item => item.name === 'DREAMMATE_MCP_TOKEN').value, firstEnv.value);
   assert.equal(h.store.listTokens({ tokenType: 'session', sessionId: 'acp-session-l2' }).length, 1);
+});
+
+test('M9: 远端 serviceUrl 不签发也不附带本地 dms_/dmt_ Token（buildAcpMcpServer / registerAcpMcp resolve）', async t => {
+  const h = await startAuthHarness(t);
+  let called = 0;
+  const fakeAuth = {
+    async resolveForAcpContext() {
+      called += 1;
+      return { token: 'dms_should_never_be_attached', jti: 'tok_fake', tokenType: 'session' };
+    },
+  };
+  const direct = await plugin.buildAcpMcpServer(
+    { serviceUrl: 'https://dreammate.example', acpMcpTransport: 'http' }, undefined,
+    { sessionId: 'remote-direct', cwd: '/tmp' }, fakeAuth,
+  );
+  assert.equal('type' in direct, false, '远端 serviceUrl 保持 stdio 基础描述符');
+  assert.equal(JSON.stringify(direct).includes('dms_should_never_be_attached'), false);
+  assert.equal(called, 0, '远端 serviceUrl 不得调用 resolveForAcpContext 签发本地 Token');
+
+  const registry = createRegistry();
+  const ctx = cordisContext({ oneagentsAcpMcp: registry });
+  t.after(() => ctx.dispose());
+  plugin.registerAcpMcp(ctx, {
+    serviceUrl: 'https://dreammate.example', accessUrl: h.controlUrl, issuerToken: h.issuerToken,
+    sessionTokenCachePath: h.tokenCachePath,
+  });
+  const provider = registry.providers.get('dreammate-node');
+  const desc = await provider.resolve({ sessionId: 'remote-acp-session', agent: 'codex', cwd: '/tmp', lifecycle: 'new' });
+  const serialized = JSON.stringify(desc);
+  assert.equal(serialized.includes('DREAMMATE_MCP_TOKEN'), false);
+  assert.equal(serialized.includes('Authorization'), false);
+  assert.equal(h.store.listTokens({ tokenType: 'session', sessionId: 'remote-acp-session' }).length, 0,
+    '远端 serviceUrl 不得签发 dms_');
+
+  const taskDesc = await provider.resolve({
+    sessionId: 'remote-acp-session', agent: 'codex', cwd: '/tmp', lifecycle: 'new',
+    execution: { jobId: 'remote-job', attemptId: 'a', traceId: 't', roleLayer: 'L3' },
+  });
+  assert.equal(JSON.stringify(taskDesc).includes('DREAMMATE_MCP_TOKEN'), false);
+  assert.equal(h.store.listTokens({ tokenType: 'task', jobId: 'remote-job' }).length, 0,
+    '远端 serviceUrl 不得签发 dmt_');
+});
+
+test('M9: acp-mcp-stdio 仅当 parsed.hostname 为回环地址才透传 DREAMMATE_MCP_TOKEN', { timeout: 20000 }, async t => {
+  const requests = [];
+  const server = createServer((req, res) => {
+    requests.push({ url: req.url, authorization: req.headers.authorization ?? null });
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/health') res.end(JSON.stringify({ service: 'node-agent', status: 'ok' }));
+    else if (req.url === '/services') {
+      res.end(JSON.stringify({ node: 'fixture', services: [{ id: 'demo-svc', name: 'Demo', methods: { ping: { description: 'ping' } } }] }));
+    } else res.end(JSON.stringify({}));
+  });
+  await new Promise(resolve => server.listen(0, '0.0.0.0', resolve));
+  t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
+  const port = server.address().port;
+
+  async function probe(host) {
+    const spec = plugin.buildAcpMcpServer({ serviceUrl: `http://${host}:${port}` });
+    const env = { ...process.env, DREAMMATE_MCP_TOKEN: 'dms_local_only_token' };
+    for (const item of spec.env) env[item.name] = item.value;
+    const transport = new StdioClientTransport({ command: spec.command, args: spec.args, env, stderr: 'pipe' });
+    const client = new Client({ name: 'acp-mcp-m9', version: '1.0.0' });
+    await client.connect(transport);
+    try {
+      await client.listTools();
+      await client.callTool({ name: 'dreammate_list_services', arguments: {} });
+    } finally {
+      await client.close();
+    }
+  }
+
+  requests.length = 0;
+  await probe('127.0.0.1');
+  assert.ok(requests.length > 0);
+  assert.ok(requests.some(item => item.authorization === 'Bearer dms_local_only_token'),
+    '回环 hostname 才允许把 DREAMMATE_MCP_TOKEN 透传给本地请求');
+
+  requests.length = 0;
+  await probe('localhost.');
+  assert.ok(requests.length > 0, '非回环 hostname 仍可正常请求，但不得带本地 Token');
+  assert.equal(requests.some(item => item.authorization !== null), false,
+    '非回环 hostname 绝不透传 DREAMMATE_MCP_TOKEN');
 });

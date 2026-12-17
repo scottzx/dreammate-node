@@ -72,6 +72,8 @@ function isSessionAuthUnavailable(error) {
 export function buildAcpMcpServer(options, entry = ACP_MCP_STDIO_ENTRY, context = undefined, sessionAuth = undefined) {
   // 无 context（既有调用）保持完全同步的旧描述，不带任何凭据。
   if (context === undefined || context === null) return buildBaseAcpMcpServer(options, entry);
+  // M9：本地 dms_/dmt_ Token 只允许发往回环网关；远端 serviceUrl 绝不签发也不附带 Token。
+  if (!isLoopbackServiceUrl(options?.serviceUrl)) return buildBaseAcpMcpServer(options, entry);
   const auth = sessionAuthFromOptions(options, sessionAuth);
   if (!auth || typeof auth.resolveForAcpContext !== 'function') return buildBaseAcpMcpServer(options, entry);
   return buildAcpMcpServerWithAuth(options, entry, context, auth);
@@ -129,6 +131,7 @@ function attachAcpMcpCredential(spec, token) {
 }
 
 async function buildAcpMcpServerWithAuth(options, entry, context, sessionAuth) {
+  if (!isLoopbackServiceUrl(options?.serviceUrl)) return buildBaseAcpMcpServer(options, entry);
   let credential;
   try {
     credential = await sessionAuth.resolveForAcpContext(context);
@@ -152,7 +155,9 @@ export function registerAcpMcp(ctx, options, entry = ACP_MCP_STDIO_ENTRY, sessio
     if (typeof registry?.register !== 'function') return;
     acpCtx.effect(() => registry.register({
       id: ACP_MCP_SERVER_NAME,
-      resolve: (context) => buildAcpMcpServer(options, entry, context, auth),
+      resolve: (context) => (isLoopbackServiceUrl(options?.serviceUrl)
+        ? buildAcpMcpServer(options, entry, context, auth)
+        : buildBaseAcpMcpServer(options, entry)),
     }));
   });
 }
@@ -237,8 +242,10 @@ export async function apply(ctx, input = {}) {
 
           const result = normalizeResult(tool.name, raw);
           if (result.isError) {
-            const error = new Error(JSON.stringify(result));
             const code = toolResultErrorCode(result);
+            // S5：CallToolResult.isError 内嵌 TOKEN_REVOKED 也要立即清缓存并本地封禁，不留重试竞态窗口。
+            if (code === 'TOKEN_REVOKED') sessionAuth.noteDataPlaneAuthError(sessionId, 'TOKEN_REVOKED');
+            const error = new Error(JSON.stringify(result));
             if (code) error.code = code;
             throw error;
           }
@@ -251,7 +258,13 @@ export async function apply(ctx, input = {}) {
         const result = normalizeResult(tool.name, await callToolInMemory(tool.name, args));
         exec?.signal?.throwIfAborted();
         // Returning isError:true as a normal value would look successful to DSH.
-        if (result.isError) throw new Error(JSON.stringify(result));
+        if (result.isError) {
+          const code = toolResultErrorCode(result);
+          if (code === 'TOKEN_REVOKED' && typeof sessionId === 'string' && sessionId) {
+            sessionAuth.noteDataPlaneAuthError(sessionId, 'TOKEN_REVOKED');
+          }
+          throw new Error(JSON.stringify(result));
+        }
         return result;
       },
     }));

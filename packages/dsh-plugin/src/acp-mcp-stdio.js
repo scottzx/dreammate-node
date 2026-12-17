@@ -2,6 +2,8 @@
 import { parseArgs } from 'node:util';
 import { runMcpServer } from '@1agents/dreammate-node';
 
+const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+
 /**
  * Phase B-1 WP-4：stdio MCP 兜底 —— dreammateSessionAuth 通过 env 注入 DREAMMATE_MCP_TOKEN。
  * 该入口把 token 自动带到本机 :36908 的每次数据面请求（Authorization: Bearer <dms_|dmt_>）。
@@ -43,7 +45,10 @@ try {
   }
 
   const mcpToken = process.env.DREAMMATE_MCP_TOKEN?.trim();
-  if (mcpToken) installBearerFetch(mcpToken, parsed.origin);
+  // M9：只有回环 hostname 才把本地 DREAMMATE_MCP_TOKEN 透传给请求，绝不能被发往远端节点。
+  if (mcpToken && LOOPBACK_HOSTNAMES.has(parsed.hostname.toLowerCase())) {
+    installBearerFetch(mcpToken, parsed.origin);
+  }
 
   await runMcpServer({
     agentUrl: parsed.href.replace(/\/+$/, ''),

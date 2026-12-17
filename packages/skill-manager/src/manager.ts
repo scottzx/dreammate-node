@@ -163,6 +163,11 @@ function inside(root: string, target: string): boolean {
   return relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative));
 }
 
+/** 严格包含（不含等于）：project 归属的 realpath 边界校验。 */
+function strictlyInside(root: string, target: string): boolean {
+  return inside(root, target) && path.relative(root, target) !== '';
+}
+
 /** Revision ordering must stay identical across machines regardless of their locale. */
 function comparePaths(left: string, right: string): number {
   return Buffer.compare(Buffer.from(left, 'utf8'), Buffer.from(right, 'utf8'));
@@ -429,6 +434,12 @@ function scanSource(source: SourceConfig): ScanResult {
     const configured = source.dir ?? source.project!;
     const anchor = fs.realpathSync(configured);
     if (!fs.statSync(anchor).isDirectory()) failure('Skill source is not a directory');
+    // M7：project 级 source 扫描每个 Skill 目录（及入口文件）时，realpath 必须严格位于 realpath(project_root) 之内。
+    const projectRoot = visibilityScopeOf(source) === 'project' ? projectRootOf(source) : undefined;
+    let realProjectRoot: string | undefined;
+    if (projectRoot !== undefined) {
+      try { realProjectRoot = fs.realpathSync(projectRoot); } catch { realProjectRoot = path.resolve(projectRoot); }
+    }
     const roots: { root: string; identity: string }[] = [];
     const visited = new Set<string>();
     if (source.dir) roots.push({ root: anchor, identity: '' });
@@ -446,6 +457,10 @@ function scanSource(source: SourceConfig): ScanResult {
     const walk = (directory: string, identity: string, depth: number): void => {
       const real = fs.realpathSync(directory);
       if (!inside(anchor, real)) failure('Skill directory leaves its source');
+      if (realProjectRoot !== undefined && !strictlyInside(realProjectRoot, real)) {
+        errors.add('Skill directory leaves its project root');
+        return;
+      }
       if (visited.has(real)) return;
       visited.add(real);
       if (!fs.statSync(real).isDirectory()) return;
@@ -454,6 +469,16 @@ function scanSource(source: SourceConfig): ScanResult {
       if (budget.entries > MAX_SOURCE_ENTRIES) failure('Skill source exceeds the entry count limit');
       const hasEntry = ENTRY_FILES.some(candidate => children.some(entry => entry.name === candidate && entry.isFile()));
       if (hasEntry) {
+        if (realProjectRoot !== undefined) {
+          const entryName = ENTRY_FILES.find(candidate => children.some(entry => entry.name === candidate && entry.isFile()))!;
+          let entryReal: string;
+          try { entryReal = fs.realpathSync(path.join(real, entryName)); }
+          catch { errors.add('Skill entry leaves its project root'); return; }
+          if (!strictlyInside(realProjectRoot, entryReal)) {
+            errors.add('Skill entry leaves its project root');
+            return;
+          }
+        }
         if (skills.length >= MAX_SKILLS) failure('Skill source exceeds the skill count limit');
         try { const skill = packageAt(real, source, identity || '.', budget); if (skill) skills.push(skill); }
         catch (error) { errors.add(safeError(error)); }

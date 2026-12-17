@@ -281,3 +281,32 @@ test('skill discovery: inaccessible shared directories produce diagnostics inste
   assert.equal(result.diagnostics[0]?.source_id, 'shared');
   assert.doesNotMatch(JSON.stringify(result.diagnostics), /PRIVATE_PATH_PERMISSION/);
 });
+
+test('M7: project candidate symlinks escaping the project root are skipped and never attributed to the project', { timeout: 20000 }, async t => {
+  const home = await temporary(t);
+  const projectA = await mkdir(path.join(home, 'project-a'));
+  const projectB = await mkdir(path.join(home, 'project-b'));
+  const secretSkill = await skill(path.join(projectB, '.agents', 'skills', 'secret'));
+  await mkdir(path.join(projectA, '.agents'));
+  await fs.symlink(path.join(projectB, '.agents', 'skills'), path.join(projectA, '.agents', 'skills'), 'dir');
+  const claudeRoot = await mkdir(path.join(projectA, '.claude', 'skills'));
+  await fs.symlink(secretSkill, path.join(claudeRoot, 'leak'), 'dir');
+  const log = path.join(home, 'provider-calls.jsonl');
+  const command = await fakeCommand(home, pagedProvider);
+  const result = await discoverSkillDirectories({
+    home,
+    env: {
+      FIXTURE_LOG: log,
+      FIXTURE_PAGES: JSON.stringify([{ projects: [{ workspace: projectA, workspaces: [projectA] }], hasMore: false }]),
+    },
+    platform: 'win32',
+    sessionCommand: command,
+  });
+  assert.equal(result.project_status, 'ok', JSON.stringify(result.diagnostics));
+  assert.equal(result.directories.some(item => item.dir === secretSkill || item.dir.startsWith(projectB)), false,
+    '跨项目 symlink 逃逸的候选目录绝不能以 project scope 归属到原项目');
+  assert.equal(result.directories.some(item => item.dir === secretSkill), false);
+  assert.ok(result.diagnostics.some(item => /escapes its project root/.test(item.error)),
+    '逃逸必须留下安全诊断');
+  assert.doesNotMatch(JSON.stringify(result.diagnostics), new RegExp(home.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+});
