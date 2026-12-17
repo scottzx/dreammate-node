@@ -1,0 +1,613 @@
+/**
+ * Phase B-1 WP-4: `dreammateSessionAuth` — DSH 进程内单点持有 `dmi_` 的会话鉴权客户端。
+ *
+ * 契约：docs/phase-b-scoped-token-auth-contract-v1.0.md §3.3 / §5.1 / §5.2 / §5.3。
+ *
+ * - `dmi_` 根凭据只在本模块里读取，且只用于 `:36910` 控制面（绝不用于数据面，也绝不下发给其他插件）。
+ * - `dms_` 按 `sessionId` 缓存在进程内 Map（零换 Token、零重连）；`dmt_` 按 L3 执行上下文每次签发。
+ * - 数据面返回 401 `TOKEN_REVOKED` 时，调用方必须调 `noteDataPlaneAuthError` 清缓存并本地封禁该
+ *   sessionId —— 之后的懒创建路径直接报错，严禁静默重新签发绕过吊销。
+ */
+
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+
+/** 控制面（:36910）默认地址；可用 input.accessUrl 或 DREAMMATE_ACCESS_URL 覆盖（必须回环）。 */
+export const DEFAULT_ACCESS_URL = 'http://127.0.0.1:36910';
+export const ACCESS_URL_ENV = 'DREAMMATE_ACCESS_URL';
+export const ISSUER_TOKEN_ENV = 'DREAMMATE_ISSUER_TOKEN';
+
+/** 与 src/auth-policy.ts DEFAULT_AGENT_DENIED_METHODS 对齐（插件是纯 JS，不能反向 import 根包 TS）。 */
+export const DEFAULT_AGENT_DENIED_METHODS = Object.freeze([
+  'a2a-gateway:execution_submit',
+  'a2a-gateway:remote_agent_spawn',
+]);
+
+/** DSH 原生工具面（MCP_TOOLS 去掉 dreammate_access）的默认 allowedMcpTools。 */
+export const DSH_TOOL_MCP_TOOL_NAMES = Object.freeze([
+  'dreammate_search_skills',
+  'dreammate_read_skill',
+  'dreammate_search_tools',
+  'dreammate_list_nodes',
+  'dreammate_list_services',
+  'dreammate_list_capabilities',
+  'dreammate_inspect',
+  'dreammate_invoke',
+  'dreammate_download_skill',
+  'dreammate_manage_service',
+]);
+
+/** 数据面 401/403 的鉴权错误码（§3.3）。 */
+export const AUTH_ERROR_CODES = Object.freeze([
+  'TOKEN_MISSING',
+  'TOKEN_INVALID',
+  'TOKEN_EXPIRED',
+  'TOKEN_REVOKED',
+  'SCOPE_DENIED',
+]);
+
+export class DreammateAuthError extends Error {
+  /**
+   * @param {string} code 稳定的错误码（TOKEN_* / SCOPE_DENIED / ACCESS_UNAVAILABLE / ISSUER_TOKEN_MISSING ...）
+   * @param {string} message
+   * @param {{ status?: number, cause?: unknown }} [options]
+   */
+  constructor(code, message, options = {}) {
+    super(message, options.cause === undefined ? undefined : { cause: options.cause });
+    this.name = 'DreammateAuthError';
+    this.code = code;
+    if (options.status !== undefined) this.status = options.status;
+  }
+}
+
+const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+
+/** 是否是回环 http(s) URL（控制面只允许本机）。 */
+export function isLoopbackHttpUrl(value) {
+  try {
+    const url = value instanceof URL ? value : new URL(String(value));
+    return (url.protocol === 'http:' || url.protocol === 'https:') && LOOPBACK_HOSTNAMES.has(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function nonEmptyString(value) {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+}
+
+/**
+ * 归一化 `dreammateSessionAuth` 的构造选项（只做本地校验，不发请求）。
+ * 优先级：显式配置 > 环境变量 > 默认值。
+ */
+export function resolveSessionAuthOptions(input = {}, env = process.env) {
+  const rawAccessUrl = nonEmptyString(input.accessUrl) ?? nonEmptyString(env?.[ACCESS_URL_ENV]) ?? DEFAULT_ACCESS_URL;
+  let parsed;
+  try {
+    parsed = new URL(rawAccessUrl);
+  } catch {
+    throw new Error(`accessUrl 不是合法 URL: ${rawAccessUrl}`);
+  }
+  if (!isLoopbackHttpUrl(parsed)) {
+    throw new Error('accessUrl 必须是本机回环地址（127.0.0.1 / localhost / ::1）');
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error('accessUrl 不得携带凭据、查询或片段');
+  }
+  const accessUrl = parsed.href.replace(/\/+$/, '');
+  const issuerToken = nonEmptyString(input.issuerToken) ?? nonEmptyString(env?.[ISSUER_TOKEN_ENV]);
+  const configuredTokenPath = nonEmptyString(input.issuerTokenPath)
+    ?? nonEmptyString(env?.DREAMMATE_ISSUER_TOKEN_PATH);
+  const issuerTokenPath = configuredTokenPath
+    ? configuredTokenPath.replace(/^~(?=$|[\\/])/, os.homedir())
+    : path.join(os.homedir(), '.1agents', 'auth', 'issuer.token');
+  const requestTimeoutMs = input.requestTimeoutMs === undefined ? 10_000 : input.requestTimeoutMs;
+  if (!Number.isSafeInteger(requestTimeoutMs) || requestTimeoutMs < 1) {
+    throw new Error('requestTimeoutMs 必须是正整数');
+  }
+  return { accessUrl, issuerToken, issuerTokenPath, requestTimeoutMs, env };
+}
+
+function cloneScope(scope) {
+  // TokenScope 是纯 JSON 结构；JSON 往返足以做深拷贝（也保证不修改调用方对象）。
+  return scope === undefined ? undefined : JSON.parse(JSON.stringify(scope));
+}
+
+/**
+ * L2 非托管 DSH 会话的「安全最小默认 Scope」：
+ * - restricted 白名单基线 + 本机节点；
+ * - 默认封禁底层派单方法（对齐 DEFAULT_AGENT_DENIED_METHODS）；
+ * - 有 header.cwd 时自动把该目录写入 skillScope.allowedProjectRoots（project 级 Skill 归属权威）。
+ */
+export function buildLazySessionScope(options = {}) {
+  const allowedTools = options.allowedMcpTools ?? DSH_TOOL_MCP_TOOL_NAMES;
+  const scope = {
+    profile: 'restricted',
+    allowedMcpTools: [...allowedTools],
+    allowedNodes: ['localhost'],
+    allowedServices: ['*'],
+    allowedMethods: ['*'],
+    deniedMethods: [...DEFAULT_AGENT_DENIED_METHODS],
+  };
+  const cwd = nonEmptyString(options.cwd);
+  if (cwd) {
+    scope.skillScope = {
+      allowedScopes: ['global', 'shared', 'project'],
+      allowedProjectRoots: [cwd],
+    };
+  }
+  return scope;
+}
+
+function isTraceIdUsable(value) {
+  if (typeof value !== 'string' || value.length < 1 || value.length > 128) return false;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 0x20 || code > 0x7e) return false;
+  }
+  return value.trim().length > 0;
+}
+
+/** 从 DSH ToolExecution 里取可透传的 traceId（缺失/非法返回 undefined，不强制）。 */
+export function traceIdFromExec(exec) {
+  const candidates = [exec?.traceId, exec?.trace?.id, exec?.metadata?.traceId];
+  for (const candidate of candidates) {
+    if (isTraceIdUsable(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+/** JSON-RPC error payload → 鉴权错误码（error.data.code / error_code / code）。 */
+export function errorCodeFromPayload(payload) {
+  if (!payload || typeof payload !== 'object') return undefined;
+  if (typeof payload.error_code === 'string') return payload.error_code;
+  const data = payload.error?.data;
+  if (data && typeof data === 'object') {
+    if (typeof data.code === 'string') return data.code;
+    if (typeof data.error_code === 'string') return data.error_code;
+  }
+  if (typeof payload.code === 'string' && AUTH_ERROR_CODES.includes(payload.code)) return payload.code;
+  return undefined;
+}
+
+/** tools/call 的 CallToolResult.isError 里的 error_code（SCOPE_DENIED 等，存于 structuredContent 或 text JSON）。 */
+export function toolResultErrorCode(result) {
+  if (!result || typeof result !== 'object') return undefined;
+  const structured = result.structuredContent;
+  if (structured && typeof structured === 'object' && typeof structured.error_code === 'string') {
+    return structured.error_code;
+  }
+  if (Array.isArray(result.content)) {
+    for (const block of result.content) {
+      if (block && block.type === 'text' && typeof block.text === 'string') {
+        try {
+          const parsed = JSON.parse(block.text);
+          if (parsed && typeof parsed === 'object' && typeof parsed.error_code === 'string') return parsed.error_code;
+        } catch { /* 普通文本输出，不是错误信封 */ }
+      }
+    }
+  }
+  return undefined;
+}
+
+/** 解析 MCP Streamable HTTP 响应体（支持 application/json 与 text/event-stream 两种）。 */
+export function parseMcpHttpResponseBody(text, contentType) {
+  const raw = typeof text === 'string' ? text : '';
+  const type = (contentType ?? '').toLowerCase();
+  if (type.includes('text/event-stream')) {
+    const messages = [];
+    for (const block of raw.split(/\r?\n\r?\n/)) {
+      const dataLines = block.split(/\r?\n/)
+        .filter(line => line.startsWith('data:'))
+        .map(line => line.slice(5).trimStart());
+      if (!dataLines.length) continue;
+      const payload = dataLines.join('\n');
+      if (!payload || payload === '[DONE]') continue;
+      try { messages.push(JSON.parse(payload)); } catch { /* ignore malformed SSE frame */ }
+    }
+    if (!messages.length) throw new SyntaxError('MCP SSE response contained no JSON-RPC message');
+    // 取第一条带 result 或 error 的消息（最接近本次 tools/call 的响应）。
+    return messages.find(message => message && (message.result !== undefined || message.error !== undefined)) ?? messages[0];
+  }
+  if (!raw.trim()) throw new SyntaxError('MCP response body is empty');
+  return JSON.parse(raw);
+}
+
+/**
+ * 直接以标准 MCP Streamable HTTP 调 `POST <serviceUrl>/mcp` 的 `tools/call`。
+ * 成功返回 JSON-RPC `result`（CallToolResult 形状）；鉴权/协议错误抛 DreammateAuthError 或 Error。
+ *
+ * @param {{ serviceUrl: string, token: string, toolName: string, args: unknown, traceId?: string,
+ *           signal?: AbortSignal, timeoutMs?: number, fetchImpl?: typeof fetch }} input
+ */
+export async function callDreammateMcpToolHttp(input) {
+  const serviceUrl = new URL(input.serviceUrl);
+  const url = new URL(serviceUrl.href);
+  url.pathname = '/mcp';
+  url.search = '';
+  url.hash = '';
+  const headers = {
+    'content-type': 'application/json',
+    accept: 'application/json, text/event-stream',
+    authorization: `Bearer ${input.token}`,
+  };
+  if (input.traceId) headers['x-dreammate-trace-id'] = input.traceId;
+
+  const signals = [];
+  if (input.signal) signals.push(input.signal);
+  if (input.timeoutMs !== 0) signals.push(AbortSignal.timeout(input.timeoutMs ?? 180_000));
+  let signal;
+  if (signals.length === 0) signal = undefined;
+  else if (signals.length === 1) signal = signals[0];
+  else if (typeof AbortSignal.any === 'function') signal = AbortSignal.any(signals);
+  else signal = signals[0];
+
+  const doFetch = input.fetchImpl ?? fetch;
+  let response;
+  try {
+    response = await doFetch(url.href, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: input.toolName, arguments: input.args ?? {} },
+      }),
+      signal,
+      redirect: 'error',
+    });
+  } catch (error) {
+    throw new DreammateAuthError('DREAMMATE_DATA_PLANE_UNAVAILABLE', `调用 ${url.origin} 的 /mcp 失败: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+  }
+
+  const text = await response.text();
+  let payload;
+  try {
+    payload = parseMcpHttpResponseBody(text, response.headers.get('content-type'));
+  } catch (error) {
+    if (!response.ok) {
+      throw new DreammateAuthError(`HTTP_${response.status}`, `POST /mcp 返回 HTTP ${response.status}（响应体无法解析）`, { status: response.status });
+    }
+    throw error;
+  }
+
+  if (!response.ok || payload?.error) {
+    const code = errorCodeFromPayload(payload) ?? `HTTP_${response.status}`;
+    const message = typeof payload?.error === 'string'
+      ? payload.error
+      : (payload?.error?.message ?? payload?.error?.data?.message ?? `HTTP ${response.status}`);
+    throw new DreammateAuthError(code, message.startsWith(code) ? message : `${code}: ${message}`, { status: response.status });
+  }
+  if (payload?.result === undefined) {
+    throw new DreammateAuthError('MCP_INVALID_RESPONSE', 'MCP JSON-RPC 响应缺少 result');
+  }
+  return payload.result;
+}
+
+/**
+ * DSH 进程内单点的 `dreammateSessionAuth` 服务（契约 §5.2）。
+ *
+ * 只有 `dmi_` 在本实例内使用：所有调用都发向 `:36910` 控制面（Authorization: Bearer dmi_）。
+ */
+export class DreammateSessionAuthService {
+  constructor(options = {}, env = process.env) {
+    this.options = resolveSessionAuthOptions(options, env);
+    this.accessUrl = this.options.accessUrl;
+    /** sessionId -> { jti, token } 本地缓存（唯一保存 dms_ 明文的地方）。 */
+    this.cache = new Map();
+    /** 本地负缓存：已确认吊销的 sessionId；懒创建路径不得绕过。 */
+    this.revokedSessions = new Set();
+    /** jobId -> Set<jti>：仅做本地审计/清理用。 */
+    this.taskTokens = new Map();
+    this.nextRequestId = 1;
+  }
+
+  // ---------------------------------------------------------------------
+  // dmi_ 单点读取与控制面 HTTP
+  // ---------------------------------------------------------------------
+
+  /** 读 `dmi_`：显式 issuerToken > DREAMMATE_ISSUER_TOKEN > issuerTokenPath 文件。读不到返回 undefined。 */
+  readIssuerToken() {
+    if (this.options.issuerToken) return this.options.issuerToken;
+    const fromEnv = nonEmptyString(this.options.env?.[ISSUER_TOKEN_ENV]);
+    if (fromEnv) return fromEnv;
+    try {
+      const fromFile = fs.readFileSync(this.options.issuerTokenPath, 'utf8').trim();
+      return fromFile || undefined;
+    } catch (error) {
+      if (error && typeof error === 'object' && error.code === 'ENOENT') return undefined;
+      throw new DreammateAuthError('ISSUER_TOKEN_UNREADABLE', `读取 dmi_ 根凭据失败: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+    }
+  }
+
+  async requestControl(method, pathname, body) {
+    const token = this.readIssuerToken();
+    if (!token) {
+      throw new DreammateAuthError('ISSUER_TOKEN_MISSING', '未找到 dmi_ 根凭据（~/.1agents/auth/issuer.token 或 DREAMMATE_ISSUER_TOKEN）');
+    }
+    const url = `${this.accessUrl}${pathname}`;
+    let response;
+    try {
+      response = await fetch(url, {
+        method,
+        headers: {
+          authorization: `Bearer ${token}`,
+          ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        signal: AbortSignal.timeout(this.options.requestTimeoutMs),
+        redirect: 'error',
+      });
+    } catch (error) {
+      throw new DreammateAuthError('AUTH_UNAVAILABLE', `无法连接 :36910 控制面（${url}）: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+    }
+    const text = await response.text();
+    let payload;
+    try {
+      payload = text ? JSON.parse(text) : undefined;
+    } catch {
+      payload = undefined;
+    }
+    if (!response.ok) {
+      const code = (payload && (payload.error_code ?? payload.code)) || `HTTP_${response.status}`;
+      const message = (payload && (payload.error ?? payload.message)) || `控制面返回 HTTP ${response.status}`;
+      throw new DreammateAuthError(code, message.startsWith(code) ? message : `${code}: ${message}`, { status: response.status });
+    }
+    return payload;
+  }
+
+  // ---------------------------------------------------------------------
+  // §5.2 契约方法
+  // ---------------------------------------------------------------------
+
+  /**
+   * 幂等 upsert：同 sessionId 有活跃 dms_ → 原地刷新 scope 复用 jti（不换 token）；
+   * 若不存在活跃 dms_（且未被显式吊销封禁）→ 签发新 dms_ 并写本地 Map 缓存。
+   */
+  async ensureSessionToken(input) {
+    if (!input || typeof input !== 'object') throw new TypeError('ensureSessionToken input must be an object');
+    const sessionId = input.sessionId;
+    if (typeof sessionId !== 'string' || !sessionId) throw new Error('sessionId 必填');
+    const body = {
+      sessionId,
+      scope: input.scope,
+      issuer: input.issuer ?? 'dsh-plugin',
+      ...(input.originSessionId !== undefined ? { originSessionId: input.originSessionId } : {}),
+      ...(input.roleLayer !== undefined ? { roleLayer: input.roleLayer } : {}),
+      ...(input.roleId !== undefined ? { roleId: input.roleId } : {}),
+      ...(input.superagentId !== undefined ? { superagentId: input.superagentId } : {}),
+      ...(input.projectRoot !== undefined ? { projectRoot: input.projectRoot } : {}),
+      ...(input.ttlSec !== undefined ? { ttlSec: input.ttlSec } : {}),
+    };
+    let result;
+    try {
+      result = await this.requestControl('POST', '/auth/tokens/ensure-session', body);
+    } catch (error) {
+      if (error instanceof DreammateAuthError && error.code === 'TOKEN_REVOKED') this.revokedSessions.add(sessionId);
+      throw error;
+    }
+    let token = typeof result?.token === 'string' ? result.token : undefined;
+    if (!token) {
+      const cached = this.cache.get(sessionId);
+      if (cached && cached.jti === result.jti) {
+        token = cached.token;
+      } else {
+        // 活跃 jti 在控制面已持久化（例如 DSH 重启后本地 Map 为空）→ 轮换拿一次新明文。
+        const rotated = await this.requestControl('POST', `/auth/tokens/${encodeURIComponent(result.jti)}/rotate`, { graceSec: 0 });
+        token = rotated?.token;
+      }
+    }
+    if (typeof token !== 'string' || !token) throw new DreammateAuthError('TOKEN_MISSING', '控制面未返回 dms_ 明文');
+    this.cache.set(sessionId, { jti: result.jti, token, sessionId });
+    this.revokedSessions.delete(sessionId);
+    return { jti: result.jti, created: result.created === true };
+  }
+
+  /** 若该 sessionId 尚未建账（无本地活跃缓存）→ 静默 no-op；否则 PATCH 原地热更新 Scope。 */
+  async updateScope(sessionId, scope) {
+    const cached = this.cache.get(sessionId);
+    if (!cached) return { updated: false };
+    await this.requestControl('PATCH', `/auth/tokens/${encodeURIComponent(cached.jti)}/scope`, { scope });
+    return { updated: true, jti: cached.jti };
+  }
+
+  /** 幂等按 sessionId 吊销并清本地缓存 + 本地封禁。 */
+  async revokeSession(sessionId, reason) {
+    if (typeof sessionId !== 'string' || !sessionId) throw new Error('sessionId 必填');
+    const result = await this.requestControl('POST', '/auth/tokens/revoke-by-session', {
+      sessionId,
+      ...(reason !== undefined ? { reason } : {}),
+    });
+    this.cache.delete(sessionId);
+    this.revokedSessions.add(sessionId);
+    return { revokedCount: Number(result?.revokedCount) || 0 };
+  }
+
+  /** 幂等按 jobId 吊销 L3 dmt_（供 1ACP 在任务终态调用）。 */
+  async revokeJob(jobId, reason) {
+    if (typeof jobId !== 'string' || !jobId) throw new Error('jobId 必填');
+    const result = await this.requestControl('POST', '/auth/tokens/revoke-by-job', {
+      jobId,
+      ...(reason !== undefined ? { reason } : {}),
+    });
+    this.taskTokens.delete(jobId);
+    return { revokedCount: Number(result?.revokedCount) || 0 };
+  }
+
+  /** 单条秒级吊销（DELETE /auth/tokens/:jti）。 */
+  async revokeToken(jti, reason) {
+    if (typeof jti !== 'string' || !jti) throw new Error('jti 必填');
+    const result = await this.requestControl('DELETE', `/auth/tokens/${encodeURIComponent(jti)}`, {
+      ...(reason !== undefined ? { reason } : {}),
+    });
+    for (const [sessionId, cached] of this.cache) {
+      if (cached.jti === jti) this.cache.delete(sessionId);
+    }
+    return { revoked: result?.revoked === true, revokedAt: result?.revoked_at };
+  }
+
+  // ---------------------------------------------------------------------
+  // §5.2 L2 懒签发 / 防吊销绕过
+  // ---------------------------------------------------------------------
+
+  /**
+   * DSH 原生 ctx.tools execute(args, exec) 的会话凭据解析：
+   * 1. SessionId 只取不可伪造的 `exec.agent.id`；header 取 `exec.agent.session.header`；
+   * 2. 本地缓存命中直接返回；
+   * 3. 本地已标记 revoked → 直接抛 TOKEN_REVOKED（绝不重新签发）；
+   * 4. 否则按安全最小默认 Scope 懒签发 dms_（roleLayer: 'L2'）。
+   *
+   * @returns {Promise<{ sessionId: string, jti: string, token: string, traceId?: string }>}
+   */
+  async resolveTokenForDshTool(exec) {
+    const sessionId = exec?.agent?.id;
+    if (typeof sessionId !== 'string' || !sessionId) {
+      throw new DreammateAuthError('SESSION_ID_MISSING', '无法从 exec.agent.id 取得不可伪造的 SessionId');
+    }
+    // 有可信调用层透传就采纳；没有则按调用生成（§6.1：dms_ 可回退默认或按调用生成）。
+    const traceId = traceIdFromExec(exec) ?? `dmtr_${randomUUID()}`;
+    const cached = this.cache.get(sessionId);
+    if (cached) return { sessionId, jti: cached.jti, token: cached.token, traceId };
+    if (this.revokedSessions.has(sessionId)) {
+      throw new DreammateAuthError('TOKEN_REVOKED', `会话 ${sessionId} 的 dms_ 已被吊销，禁止静默重新签发`);
+    }
+    const header = exec?.agent?.session?.header ?? {};
+    const cwd = nonEmptyString(header?.cwd);
+    const scope = buildLazySessionScope({ cwd });
+    const input = { sessionId, roleLayer: 'L2', scope };
+    if (cwd) input.projectRoot = cwd;
+    if (nonEmptyString(header?.parentSession)) input.originSessionId = header.parentSession;
+    const { jti } = await this.ensureSessionToken(input);
+    const issued = this.cache.get(sessionId);
+    if (!issued) throw new DreammateAuthError('TOKEN_MISSING', '懒签发后本地缓存缺失 dms_');
+    return { sessionId, jti: issued.jti ?? jti, token: issued.token, traceId };
+  }
+
+  /**
+   * 数据面鉴权失败后的本地状态维护（由 DSH 工具通路 / ACP 调用方在拿到 401 后调用）：
+   * - TOKEN_REVOKED → 清缓存 + 本地封禁（不回退、不重签）；
+   * - TOKEN_INVALID / TOKEN_EXPIRED → 只清缓存（TOKEN_EXPIRED 的合法长会话可由 ensure 受控续签）。
+   */
+  noteDataPlaneAuthError(sessionId, code) {
+    if (typeof sessionId !== 'string' || !sessionId) return;
+    if (code === 'TOKEN_REVOKED') {
+      this.cache.delete(sessionId);
+      this.revokedSessions.add(sessionId);
+      return;
+    }
+    if (code === 'TOKEN_INVALID' || code === 'TOKEN_EXPIRED') {
+      this.cache.delete(sessionId);
+    }
+  }
+
+  /** 本地是否留有该 session 的活跃缓存（测试/诊断）。 */
+  hasSession(sessionId) {
+    return this.cache.has(sessionId);
+  }
+
+  /** 读取当前缓存的 dms_ 明文（仅进程内可信调用方）。 */
+  getCachedSessionToken(sessionId) {
+    const cached = this.cache.get(sessionId);
+    return cached ? { jti: cached.jti, token: cached.token, sessionId: cached.sessionId } : undefined;
+  }
+
+  isSessionRevoked(sessionId) {
+    return this.revokedSessions.has(sessionId);
+  }
+
+  // ---------------------------------------------------------------------
+  // §5.3 外部 ACP / L3 Worker 注入
+  // ---------------------------------------------------------------------
+
+  /**
+   * 为 L3 Worker（execution.jobId 存在）签发 dmt_。
+   * - 默认 TTL 7200s；
+   * - sandboxMode === 'read-only' 时强制并入 readOnly: true（不可被 execution.scope 放宽）；
+   * - 锁定 lockedTraceId / attemptId / jobId / sessionId / originSessionId / roleId / roleLayer / projectRoot。
+   */
+  async issueTaskToken(input) {
+    if (!input || typeof input !== 'object') throw new TypeError('issueTaskToken input must be an object');
+    const jobId = input.jobId;
+    if (typeof jobId !== 'string' || !jobId) throw new Error('jobId 必填');
+    const sessionId = nonEmptyString(input.sessionId) ?? nonEmptyString(input.originSessionId);
+    if (!sessionId) throw new Error('dmt_ 需要 sessionId（context.sessionId 或 execution.originSessionId）');
+    const lockedTraceId = isTraceIdUsable(input.traceId)
+      ? input.traceId
+      : `dmtr_${randomUUID()}`;
+
+    const baseScope = input.scope === undefined
+      ? buildLazySessionScope({ cwd: nonEmptyString(input.projectRoot) })
+      : cloneScope(input.scope);
+    if (input.sandboxMode === 'read-only') baseScope.readOnly = true;
+
+    const claims = {
+      sessionId,
+      jobId,
+      lockedTraceId,
+      ...(input.attemptId !== undefined ? { attemptId: input.attemptId } : {}),
+      ...(input.originSessionId !== undefined ? { originSessionId: input.originSessionId } : {}),
+      roleLayer: input.roleLayer ?? 'L3',
+      ...(input.roleId !== undefined ? { roleId: input.roleId } : {}),
+      ...(input.projectRoot !== undefined ? { projectRoot: input.projectRoot } : {}),
+      issuer: 'dsh-plugin',
+    };
+    const result = await this.requestControl('POST', '/auth/tokens', {
+      tokenType: 'task',
+      claims,
+      scope: baseScope,
+      ttlSec: input.ttlSec ?? 7200,
+    });
+    if (typeof result?.token !== 'string' || !result.token) throw new DreammateAuthError('TOKEN_MISSING', '控制面未返回 dmt_ 明文');
+    if (!this.taskTokens.has(jobId)) this.taskTokens.set(jobId, new Set());
+    this.taskTokens.get(jobId).add(result.jti);
+    return { token: result.token, jti: result.jti, expires_at: result.expires_at ?? null, claims: result.claims, scope: result.scope };
+  }
+
+  /**
+   * `oneagentsAcpMcp.resolve(context)` 的统一入口：按 context.execution 签发/复用。
+   * - execution.jobId → dmt_（issueTaskToken）
+   * - 否则有 sessionId → ensureSessionToken 复用或签发 dms_
+   * 返回 { token, jti, tokenType } 或 undefined（无任何身份时）。
+   */
+  async resolveForAcpContext(context) {
+    const execution = context?.execution;
+    if (execution && typeof execution === 'object' && nonEmptyString(execution.jobId)) {
+      const issued = await this.issueTaskToken({
+        jobId: execution.jobId,
+        attemptId: execution.attemptId,
+        traceId: execution.traceId ?? context?.traceId,
+        sessionId: context?.sessionId ?? execution.originSessionId,
+        originSessionId: execution.originSessionId,
+        roleId: execution.roleId,
+        roleLayer: execution.roleLayer ?? 'L3',
+        projectRoot: execution.projectRoot ?? context?.cwd,
+        sandboxMode: execution.sandboxMode,
+        scope: execution.scope,
+      });
+      return { token: issued.token, jti: issued.jti, tokenType: 'task', scope: issued.scope };
+    }
+    const sessionId = nonEmptyString(context?.sessionId) ?? nonEmptyString(execution?.originSessionId);
+    if (!sessionId) return undefined;
+    const cwd = nonEmptyString(execution?.projectRoot) ?? nonEmptyString(context?.cwd);
+    const scope = execution?.scope !== undefined ? cloneScope(execution.scope) : buildLazySessionScope({ cwd });
+    const ensured = await this.ensureSessionToken({
+      sessionId,
+      roleLayer: execution?.roleLayer === 'L1' ? 'L1' : 'L2',
+      ...(execution?.roleId !== undefined ? { roleId: execution.roleId } : {}),
+      ...(execution?.originSessionId !== undefined ? { originSessionId: execution.originSessionId } : {}),
+      ...(cwd !== undefined ? { projectRoot: cwd } : {}),
+      scope,
+    });
+    const cached = this.cache.get(sessionId);
+    return { token: cached?.token, jti: ensured.jti, tokenType: 'session' };
+  }
+}
+
+export function createDreammateSessionAuth(options = {}, env = process.env) {
+  return new DreammateSessionAuthService(options, env);
+}
+
+export default DreammateSessionAuthService;

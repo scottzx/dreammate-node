@@ -9,6 +9,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import * as plugin from '../src/index.js';
 import { endpoint } from './helpers.mjs';
+import { startAuthHarness } from './auth-test-harness.mjs';
 
 function cordisContext(initialServices = {}) {
   const disposers = [];
@@ -100,6 +101,7 @@ function createRegistry() {
 
 test('buildAcpMcpServer returns ACP v1 McpServerStdio without type field', () => {
   const spec = plugin.buildAcpMcpServer({ serviceUrl: 'http://127.0.0.1:36908' });
+  assert.equal(typeof spec.then, 'undefined', '无 context 的 buildAcpMcpServer 必须保持同步返回');
   assert.equal(spec.name, 'dreammate-node');
   assert.equal('type' in spec, false, 'McpServerStdio must omit type for claude-agent-acp compatibility');
   assert.equal(spec.command, process.execPath);
@@ -142,8 +144,8 @@ test('registers into oneagentsAcpMcp regardless of load order and cleans up on r
   await plugin.apply(ctxBefore, { serviceUrl: gateway.url, serviceMode: 'external' });
   assert.equal(registryBefore.providers.size, 1);
   const provider = registryBefore.providers.get('dreammate-node');
-  const first = provider.resolve({ sessionId: 's1', agent: 'agy2', cwd: '/tmp', lifecycle: 'new' });
-  const second = provider.resolve({ sessionId: 's2', agent: 'codex', cwd: '/tmp', lifecycle: 'restore' });
+  const first = await provider.resolve({ sessionId: 's1', agent: 'agy2', cwd: '/tmp', lifecycle: 'new' });
+  const second = await provider.resolve({ sessionId: 's2', agent: 'codex', cwd: '/tmp', lifecycle: 'restore' });
   assert.deepEqual(first, second);
   assert.notEqual(first, second, 'resolve must return a defensive copy');
   assert.equal(first.args[2], gateway.url);
@@ -242,4 +244,89 @@ test('acp-mcp-stdio exits cleanly with code 0 on stdin EOF and SIGTERM', { timeo
   const [termCode, termSignal] = await once(termChild, 'exit');
   assert.equal(termCode, 0);
   assert.equal(termSignal, null);
+});
+
+test('oneagentsAcpMcp.resolve(context) 为 L3 jobId 签发 dmt_：read-only 硬锁 readOnly:true，HTTP 注入 Authorization header', async t => {
+  const h = await startAuthHarness(t);
+  const registry = createRegistry();
+  const ctx = cordisContext({ oneagentsAcpMcp: registry });
+  t.after(() => ctx.dispose());
+  await plugin.apply(ctx, {
+    serviceUrl: h.dataUrl, accessUrl: h.controlUrl, issuerToken: h.issuerToken,
+    serviceMode: 'external', acpMcpTransport: 'http',
+  });
+
+  const provider = registry.providers.get('dreammate-node');
+  const descriptor = await provider.resolve({
+    sessionId: 'acp-worker-session', agent: 'codex', cwd: '/tmp/acp-worker', lifecycle: 'new',
+    execution: {
+      originSessionId: 'origin-session', jobId: 'job-acp-1', attemptId: 'attempt-acp-1',
+      traceId: 'trace-acp-1', roleLayer: 'L3', roleId: 'worker-1', sandboxMode: 'read-only',
+      projectRoot: '/tmp/acp-worker',
+      // execution.scope 试图把 readOnly 放宽为 false —— 必须被 read-only 沙箱硬锁覆盖
+      scope: { profile: 'restricted', allowedServices: ['*'], allowedMethods: ['*'], readOnly: false },
+    },
+  });
+
+  assert.equal(descriptor.type, 'http');
+  assert.equal(descriptor.url, `${h.dataUrl}/mcp`);
+  assert.equal(descriptor.headers.length, 1);
+  assert.equal(descriptor.headers[0].name, 'Authorization');
+  assert.match(descriptor.headers[0].value, /^Bearer dmt_/);
+  const token = descriptor.headers[0].value.replace(/^Bearer /, '');
+
+  const tasks = h.store.listTokens({ tokenType: 'task', jobId: 'job-acp-1' });
+  assert.equal(tasks.length, 1, 'L3 jobId 必须签发 dmt_');
+  assert.equal(tasks[0].claims.sessionId, 'acp-worker-session');
+  assert.equal(tasks[0].claims.originSessionId, 'origin-session');
+  assert.equal(tasks[0].claims.attemptId, 'attempt-acp-1');
+  assert.equal(tasks[0].claims.lockedTraceId, 'trace-acp-1');
+  assert.equal(tasks[0].claims.roleId, 'worker-1');
+  assert.equal(tasks[0].claims.roleLayer, 'L3');
+  assert.equal(tasks[0].claims.projectRoot, '/tmp/acp-worker');
+  assert.equal(tasks[0].scope.readOnly, true, 'sandboxMode read-only 必须硬锁 readOnly:true，不可被 execution.scope 放宽');
+  assert.equal(h.store.verifyDataToken(token).ok, true);
+});
+
+test('oneagentsAcpMcp.resolve(context)：stdio 注入 DREAMMATE_MCP_TOKEN；无 execution 的 L2 会话签发/复用 dms_', async t => {
+  const h = await startAuthHarness(t);
+  const registry = createRegistry();
+  const ctx = cordisContext({ oneagentsAcpMcp: registry });
+  t.after(() => ctx.dispose());
+  await plugin.apply(ctx, {
+    serviceUrl: h.dataUrl, accessUrl: h.controlUrl, issuerToken: h.issuerToken, serviceMode: 'external',
+  });
+  const provider = registry.providers.get('dreammate-node');
+
+  // L3 jobId → stdio env 注入 DREAMMATE_MCP_TOKEN；未传 execution.scope → 默认安全 Scope 带 deniedMethods
+  const taskDescriptor = await provider.resolve({
+    sessionId: 'acp-stdio-session', agent: 'codex', cwd: '/tmp/acp-stdio', lifecycle: 'new',
+    execution: { jobId: 'job-stdio-1', attemptId: 'att-stdio-1', traceId: 'trace-stdio-1' },
+  });
+  assert.equal('type' in taskDescriptor, false, 'stdio descriptor must omit type');
+  const taskEnv = taskDescriptor.env.find(item => item.name === 'DREAMMATE_MCP_TOKEN');
+  assert.ok(taskEnv);
+  assert.match(taskEnv.value, /^dmt_/);
+  const taskRecord = h.store.listTokens({ tokenType: 'task', jobId: 'job-stdio-1' })[0];
+  assert.equal(taskRecord.scope.profile, 'restricted');
+  assert.deepEqual([...taskRecord.scope.deniedMethods].sort(),
+    ['a2a-gateway:execution_submit', 'a2a-gateway:remote_agent_spawn']);
+  assert.equal(taskRecord.claims.roleLayer, 'L3');
+  assert.equal(taskRecord.claims.lockedTraceId, 'trace-stdio-1');
+
+  // 无 execution 的 L1/L2 外部 ACP 会话 → ensureSessionToken 签发 dms_（roleLayer L2），再次 resolve 复用同一 jti
+  const acpContext = { sessionId: 'acp-session-l2', agent: 'claude', cwd: '/tmp/acp-l2', lifecycle: 'new' };
+  const first = await provider.resolve(acpContext);
+  const firstEnv = first.env.find(item => item.name === 'DREAMMATE_MCP_TOKEN');
+  assert.ok(firstEnv);
+  assert.match(firstEnv.value, /^dms_/);
+  const sessions = h.store.listTokens({ tokenType: 'session', sessionId: 'acp-session-l2' });
+  assert.equal(sessions.length, 1);
+  assert.equal(sessions[0].claims.roleLayer, 'L2');
+  assert.deepEqual(sessions[0].scope.skillScope.allowedProjectRoots, ['/tmp/acp-l2']);
+  assert.ok(sessions[0].scope.deniedMethods.includes('a2a-gateway:execution_submit'));
+
+  const second = await provider.resolve(acpContext);
+  assert.equal(second.env.find(item => item.name === 'DREAMMATE_MCP_TOKEN').value, firstEnv.value);
+  assert.equal(h.store.listTokens({ tokenType: 'session', sessionId: 'acp-session-l2' }).length, 1);
 });

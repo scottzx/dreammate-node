@@ -2,6 +2,28 @@
 import { parseArgs } from 'node:util';
 import { runMcpServer } from '@1agents/dreammate-node';
 
+/**
+ * Phase B-1 WP-4：stdio MCP 兜底 —— dreammateSessionAuth 通过 env 注入 DREAMMATE_MCP_TOKEN。
+ * 该入口把 token 自动带到本机 :36908 的每次数据面请求（Authorization: Bearer <dms_|dmt_>）。
+ */
+function installBearerFetch(token, agentOrigin) {
+  const original = globalThis.fetch;
+  globalThis.fetch = (input, init) => {
+    let url;
+    try {
+      url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+    } catch {
+      url = undefined;
+    }
+    if (url && url.origin === agentOrigin) {
+      const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+      if (!headers.has('authorization')) headers.set('authorization', `Bearer ${token}`);
+      return original(input, { ...(init ?? {}), headers });
+    }
+    return original(input, init);
+  };
+}
+
 try {
   const { values } = parseArgs({
     args: process.argv.slice(2),
@@ -19,6 +41,9 @@ try {
   if (parsed.username || parsed.password || parsed.search || parsed.hash) {
     throw new Error('agentUrl must not contain credentials, query or fragment');
   }
+
+  const mcpToken = process.env.DREAMMATE_MCP_TOKEN?.trim();
+  if (mcpToken) installBearerFetch(mcpToken, parsed.origin);
 
   await runMcpServer({
     agentUrl: parsed.href.replace(/\/+$/, ''),

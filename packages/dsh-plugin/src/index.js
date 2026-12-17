@@ -6,6 +6,19 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { acquireService, resolveServiceOptions } from './service-process.js';
 import { registerRowConfigRpc } from './row-config.js';
+import {
+  DreammateAuthError,
+  DreammateSessionAuthService,
+  callDreammateMcpToolHttp,
+  resolveSessionAuthOptions,
+  toolResultErrorCode,
+} from './session-auth.js';
+
+export {
+  DreammateAuthError,
+  DreammateSessionAuthService,
+  createDreammateSessionAuth,
+} from './session-auth.js';
 
 export const name = 'dreammate-node';
 export const inject = ['tools'];
@@ -36,11 +49,55 @@ function normalizeResult(name, result) {
   return result;
 }
 
+const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+function isLoopbackServiceUrl(serviceUrl) {
+  try {
+    const url = new URL(serviceUrl);
+    return (url.protocol === 'http:' || url.protocol === 'https:') && LOOPBACK_HOSTNAMES.has(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
+/** 只有「控制面不可用」类错误才允许在 audit 过渡期退回无身份旧通路；吊销/越权必须报错。 */
+function isSessionAuthUnavailable(error) {
+  if (!error || typeof error !== 'object') return false;
+  return error.code === 'ISSUER_TOKEN_MISSING'
+    || error.code === 'AUTH_UNAVAILABLE'
+    || error.status === 404
+    || error.status >= 500;
+}
+
 /** Build the ACP MCP descriptor. HTTP is opt-in and only valid for a loopback gateway. */
-export function buildAcpMcpServer(options, entry = ACP_MCP_STDIO_ENTRY) {
+export function buildAcpMcpServer(options, entry = ACP_MCP_STDIO_ENTRY, context = undefined, sessionAuth = undefined) {
+  // 无 context（既有调用）保持完全同步的旧描述，不带任何凭据。
+  if (context === undefined || context === null) return buildBaseAcpMcpServer(options, entry);
+  const auth = sessionAuthFromOptions(options, sessionAuth);
+  if (!auth || typeof auth.resolveForAcpContext !== 'function') return buildBaseAcpMcpServer(options, entry);
+  return buildAcpMcpServerWithAuth(options, entry, context, auth);
+}
+
+const optionSessionAuths = new WeakMap();
+
+function sessionAuthFromOptions(options, sessionAuth) {
+  if (sessionAuth && typeof sessionAuth.resolveForAcpContext === 'function') return sessionAuth;
+  const fromOptions = options?.sessionAuth;
+  if (fromOptions && typeof fromOptions.resolveForAcpContext === 'function') return fromOptions;
+  if (options && (options.accessUrl !== undefined || options.issuerToken !== undefined || options.issuerTokenPath !== undefined)) {
+    let service = optionSessionAuths.get(options);
+    if (!service) {
+      service = new DreammateSessionAuthService(resolveSessionAuthOptions(options));
+      optionSessionAuths.set(options, service);
+    }
+    return service;
+  }
+  return undefined;
+}
+
+function buildBaseAcpMcpServer(options, entry = ACP_MCP_STDIO_ENTRY) {
   if (options.acpMcpTransport === 'http') {
     const url = new URL(options.serviceUrl);
-    if (['127.0.0.1', 'localhost', '::1', '[::1]'].includes(url.hostname)) {
+    if (LOOPBACK_HOSTNAMES.has(url.hostname)) {
       url.pathname = '/mcp';
       url.search = '';
       url.hash = '';
@@ -63,15 +120,39 @@ export function buildAcpMcpServer(options, entry = ACP_MCP_STDIO_ENTRY) {
   };
 }
 
+function attachAcpMcpCredential(spec, token) {
+  if (!token) return spec;
+  if (spec.type === 'http') {
+    return { ...spec, headers: [...(spec.headers ?? []), { name: 'Authorization', value: `Bearer ${token}` }] };
+  }
+  return { ...spec, env: [...(spec.env ?? []), { name: 'DREAMMATE_MCP_TOKEN', value: token }] };
+}
+
+async function buildAcpMcpServerWithAuth(options, entry, context, sessionAuth) {
+  let credential;
+  try {
+    credential = await sessionAuth.resolveForAcpContext(context);
+  } catch (error) {
+    // audit 过渡期：没有 dmi_ / 控制面未启动时退回无凭据描述，让旧链路继续可用；
+    // TOKEN_REVOKED 等明确吊销错误照常抛出，绝不静默降级。
+    if (isSessionAuthUnavailable(error)) credential = undefined;
+    else throw error;
+  }
+  const spec = buildBaseAcpMcpServer(options, entry);
+  if (!credential || typeof credential.token !== 'string' || !credential.token) return spec;
+  return attachAcpMcpCredential(spec, credential.token);
+}
+
 /** Optionally register DreamMate progressive-discovery MCP into 1ACP's Cordis registry. */
-export function registerAcpMcp(ctx, options, entry = ACP_MCP_STDIO_ENTRY) {
+export function registerAcpMcp(ctx, options, entry = ACP_MCP_STDIO_ENTRY, sessionAuth = undefined) {
   if (typeof ctx?.inject !== 'function') return;
+  const auth = sessionAuthFromOptions(options, sessionAuth);
   ctx.inject([ACP_MCP_SERVICE], (acpCtx) => {
     const registry = acpCtx?.[ACP_MCP_SERVICE];
     if (typeof registry?.register !== 'function') return;
     acpCtx.effect(() => registry.register({
       id: ACP_MCP_SERVER_NAME,
-      resolve: () => buildAcpMcpServer(options, entry),
+      resolve: (context) => buildAcpMcpServer(options, entry, context, auth),
     }));
   });
 }
@@ -80,21 +161,30 @@ export async function apply(ctx, input = {}) {
   const options = resolveServiceOptions(input);
   registerRowConfigRpc(ctx);
   await ctx.effect(() => acquireService(options));
-  // Use the published gateway API rather than duplicating its routing or relying
-  // on an unpublished callDreammateTool export. No extra MCP process is needed.
-  const client = new Client({ name: nodePackage.name, version: nodePackage.version });
-  await ctx.effect(async () => {
+
+  // Phase B-1 WP-4：DSH 进程内单点 dreammateSessionAuth（单点持 dmi_，按 sessionId 缓存 dms_）。
+  const sessionAuth = new DreammateSessionAuthService(resolveSessionAuthOptions(input));
+  if (typeof ctx.provide === 'function') {
+    await ctx.effect(() => ctx.provide('dreammateSessionAuth', sessionAuth));
+  }
+
+  const toolTransport = input.toolTransport ?? 'auto';
+  const allowSessionAuthFallback = input.sessionAuthFallback !== 'error';
+
+  /** Legacy / 非回环网关路径：进程内 MCP client（仅在无法拿到会话凭据时使用，不再常驻共享 client）。 */
+  async function callToolInMemory(toolName, args) {
+    const client = new Client({ name: nodePackage.name, version: nodePackage.version });
     const server = createMcpServer({ agentUrl: options.serviceUrl, exposeAccessControl: false });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     try {
       await server.connect(serverTransport);
       await client.connect(clientTransport);
-    } catch (error) {
+      return await client.callTool({ name: toolName, arguments: args }, undefined, { timeout: 180_000 });
+    } finally {
       await Promise.allSettled([client.close(), server.close()]);
-      throw error;
     }
-    return async () => { await Promise.allSettled([client.close(), server.close()]); };
-  });
+  }
+
   for (const tool of DSH_TOOLS) {
     ctx.effect(() => ctx.tools.register({
       name: tool.name,
@@ -106,10 +196,59 @@ export async function apply(ctx, input = {}) {
         if (!args || typeof args !== 'object' || Array.isArray(args)) {
           throw new TypeError('DreamMate tool arguments must be an object');
         }
+
+        const sessionId = exec?.agent?.id;
+        const useSessionHttp = toolTransport !== 'inmemory'
+          && typeof sessionId === 'string' && sessionId.length > 0
+          && isLoopbackServiceUrl(options.serviceUrl);
+
+        if (useSessionHttp) {
+          let grant;
+          try {
+            grant = await sessionAuth.resolveTokenForDshTool(exec);
+          } catch (error) {
+            if (allowSessionAuthFallback && isSessionAuthUnavailable(error)) {
+              // audit 过渡期：控制面未启动/无 dmi_ → 退回无身份旧通路（strict 模式数据面会 401）。
+              const legacy = normalizeResult(tool.name, await callToolInMemory(tool.name, args));
+              exec?.signal?.throwIfAborted();
+              if (legacy.isError) throw new Error(JSON.stringify(legacy));
+              return legacy;
+            }
+            throw error;
+          }
+
+          let raw;
+          try {
+            raw = await callDreammateMcpToolHttp({
+              serviceUrl: options.serviceUrl,
+              token: grant.token,
+              toolName: tool.name,
+              args,
+              traceId: grant.traceId,
+              signal: exec?.signal,
+            });
+          } catch (error) {
+            if (error instanceof DreammateAuthError) {
+              sessionAuth.noteDataPlaneAuthError(grant.sessionId, error.code);
+            }
+            throw error;
+          }
+          exec?.signal?.throwIfAborted();
+
+          const result = normalizeResult(tool.name, raw);
+          if (result.isError) {
+            const error = new Error(JSON.stringify(result));
+            const code = toolResultErrorCode(result);
+            if (code) error.code = code;
+            throw error;
+          }
+          return result;
+        }
+
+        // 无 SessionId（老调用方 / 非会话上下文）或非回环网关：保持原 MCP 语义的进程内通路。
         // The upstream gateway owns request timeouts. Await settlement rather than
         // abandoning a write and giving the caller a false cancellation guarantee.
-        const result = normalizeResult(tool.name,
-          await client.callTool({ name: tool.name, arguments: args }, undefined, { timeout: 180_000 }));
+        const result = normalizeResult(tool.name, await callToolInMemory(tool.name, args));
         exec?.signal?.throwIfAborted();
         // Returning isError:true as a normal value would look successful to DSH.
         if (result.isError) throw new Error(JSON.stringify(result));
@@ -117,5 +256,5 @@ export async function apply(ctx, input = {}) {
       },
     }));
   }
-  registerAcpMcp(ctx, options);
+  registerAcpMcp(ctx, options, undefined, sessionAuth);
 }
