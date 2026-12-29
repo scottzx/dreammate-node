@@ -122,7 +122,10 @@ window.__ModuleLoader__.load({
       'loopback.level': 'Deflate 压缩级别（1–9）',
       'loopback.levelHint': '默认 6，比 DSH 原生 level 1 再省约 25%–40% 流量。',
       'hostSwitcher.label': '当前设备',
-      'hostSwitcher.switching': '正在切换…',
+      'hostSwitcher.profile': 'Profile',
+      'hostSwitcher.menuTitle': '切换设备与环境',
+      'hostSwitcher.uiBadge': 'UI',
+      'hostSwitcher.switching': '切换中…',
       'hostSwitcher.failed': '切换失败',
     };
 
@@ -163,6 +166,9 @@ window.__ModuleLoader__.load({
       'loopback.level': 'Deflate level (1–9)',
       'loopback.levelHint': 'Default 6 for stronger compression than DSH default level 1.',
       'hostSwitcher.label': 'Current device',
+      'hostSwitcher.profile': 'Profile',
+      'hostSwitcher.menuTitle': 'Switch device & profile',
+      'hostSwitcher.uiBadge': 'UI',
       'hostSwitcher.switching': 'Switching…',
       'hostSwitcher.failed': 'Switch failed',
     };
@@ -513,12 +519,71 @@ window.__ModuleLoader__.load({
       );
     }
 
+    const HOST_SWITCHER_STYLE = `
+.dm-hs { position: relative; width: 100%; min-width: 0; font-family: inherit; }
+.dm-hs * { box-sizing: border-box; }
+.dm-hs-trigger { display: flex; align-items: center; gap: 7px; width: 100%; height: 32px; padding: 0 9px; border-radius: var(--dsw-radius-md, 8px); border: 1px solid var(--dsw-alias-border-l2); background: transparent; color: var(--dsw-alias-label-primary); font: inherit; font-size: 12px; cursor: pointer; transition: background var(--ds-transition-duration, 120ms) var(--ds-ease-in-out, ease), border-color var(--ds-transition-duration, 120ms) var(--ds-ease-in-out, ease); text-align: left; }
+.dm-hs-trigger:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
+.dm-hs-trigger[aria-expanded="true"] { background: var(--dsw-alias-interactive-bg-active); border-color: var(--dsw-alias-border-l3); }
+.dm-hs-trigger:focus-visible { outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color); outline-offset: 1px; }
+.dm-hs-trigger:disabled { opacity: 0.65; cursor: progress; }
+.dm-hs-icon { display: inline-flex; flex: none; color: var(--dsw-alias-label-secondary); }
+.dm-hs-main { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 auto; }
+.dm-hs-device { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.dm-hs-badge { flex: none; padding: 1px 6px; border-radius: var(--dsw-radius-sm, 6px); background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-secondary); font-size: 11px; line-height: 16px; white-space: nowrap; }
+.dm-hs-chev { display: inline-flex; flex: none; color: var(--dsw-alias-label-tertiary); transition: transform var(--ds-transition-duration, 120ms) var(--ds-ease-in-out, ease); }
+.dm-hs-trigger[aria-expanded="true"] .dm-hs-chev { transform: rotate(180deg); }
+.dm-hs-popover { position: absolute; left: 0; right: 0; bottom: calc(100% + 6px); min-width: 224px; max-width: calc(100vw - 24px); max-height: min(60vh, 360px); overflow-y: auto; z-index: 900; padding: 6px; border-radius: var(--dsw-radius-lg, 12px); border: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-1); box-shadow: var(--dsw-elevation-prominent); display: flex; flex-direction: column; gap: 2px; }
+.dm-hs-head { padding: 4px 8px 6px; font-size: 11px; font-weight: 500; color: var(--dsw-alias-label-tertiary); letter-spacing: 0.01em; }
+.dm-hs-group { display: flex; flex-direction: column; gap: 4px; padding: 6px 8px; border-radius: var(--dsw-radius-md, 8px); }
+.dm-hs-group + .dm-hs-group { border-top: 1px solid var(--dsw-alias-border-l1); border-top-left-radius: 0; border-top-right-radius: 0; }
+.dm-hs-group-title { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 500; color: var(--dsw-alias-label-secondary); min-width: 0; }
+.dm-hs-group-title-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dm-hs-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.dm-hs-chip { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 9px; border-radius: var(--dsw-radius-sm, 6px); border: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-secondary); font: inherit; font-size: 12px; cursor: pointer; transition: background var(--ds-transition-duration, 120ms) var(--ds-ease-in-out, ease), color var(--ds-transition-duration, 120ms) var(--ds-ease-in-out, ease), border-color var(--ds-transition-duration, 120ms) var(--ds-ease-in-out, ease); }
+.dm-hs-chip:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.dm-hs-chip-active { background: var(--dsw-alias-interactive-bg-active); border-color: var(--dsw-alias-state-business-primary); color: var(--dsw-alias-label-primary); font-weight: 500; }
+.dm-hs-chip:focus-visible, .dm-hs-row:focus-visible { outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color); outline-offset: 1px; }
+.dm-hs-chip-tag { font-size: 10px; line-height: 14px; padding: 0 4px; border-radius: var(--dsw-radius-xs, 4px); background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-tertiary); }
+.dm-hs-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; height: 32px; padding: 0 8px; border: 0; border-radius: var(--dsw-radius-md, 8px); background: transparent; color: var(--dsw-alias-label-primary); font: inherit; font-size: 12px; cursor: pointer; text-align: left; transition: background var(--ds-transition-duration, 120ms) var(--ds-ease-in-out, ease); }
+.dm-hs-row:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
+.dm-hs-row-active { background: var(--dsw-alias-interactive-bg-active); font-weight: 500; }
+.dm-hs-dot { width: 6px; height: 6px; border-radius: 999px; flex: none; background: var(--dsw-alias-state-business-primary); }
+.dm-hs-err { margin: 4px 8px 2px; font-size: 11px; color: var(--dsw-alias-state-error-primary); }
+`;
+
+    function hostIconSvg() {
+      return h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': 'true' },
+        h('rect', { x: 2, y: 2.5, width: 12, height: 8.5, rx: 1.5, stroke: 'currentColor', strokeWidth: 1.3 }),
+        h('path', { d: 'M5.5 13.5h5M8 11v2.5', stroke: 'currentColor', strokeWidth: 1.3, strokeLinecap: 'round' }),
+      );
+    }
+
+    function chevronSvg() {
+      return h('svg', { width: 12, height: 12, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': 'true' },
+        h('path', { d: 'M4 6.5l4 4 4-4', stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round', strokeLinejoin: 'round' }),
+      );
+    }
+
+    function normalizeSwitcherDevices(rawDevices) {
+      return (Array.isArray(rawDevices) ? rawDevices : []).map((device) => {
+        const profiles = Array.isArray(device.profiles) && device.profiles.length > 0
+          ? device.profiles
+          : [{ id: 'default', targetKey: device.id, deviceId: device.id, label: device.label, local: device.local === true, mode: 'data' }];
+        const defaultProfile = device.defaultProfile || (profiles.find((p) => p.local) || profiles[0]).id;
+        return { ...device, defaultProfile, profiles };
+      });
+    }
+
     function HostSwitcherFooter(props) {
       const { t } = props;
       const [devices, setDevices] = useState([]);
-      const [active, setActive] = useState('');
+      const [activeDevice, setActiveDevice] = useState('');
+      const [activeTarget, setActiveTarget] = useState('');
+      const [open, setOpen] = useState(false);
       const [busy, setBusy] = useState(false);
       const [error, setError] = useState('');
+      const rootRef = React.useRef(null);
 
       useEffect(() => {
         let disposed = false;
@@ -526,51 +591,133 @@ window.__ModuleLoader__.load({
           .then((response) => response.ok ? response.json() : Promise.reject(new Error(`HTTP ${response.status}`)))
           .then((body) => {
             if (disposed) return;
-            setDevices(Array.isArray(body.devices) ? body.devices : []);
-            setActive(body.activeDeviceId ?? '');
+            const list = normalizeSwitcherDevices(body.devices);
+            setDevices(list);
+            const resolvedDeviceId = body.activeDeviceId ?? list[0]?.id ?? '';
+            const currentDev = list.find((d) => d.id === resolvedDeviceId) || list[0];
+            const fallbackTarget = currentDev
+              ? (currentDev.profiles.find((p) => p.id === currentDev.defaultProfile) || currentDev.profiles[0])?.targetKey
+              : '';
+            setActiveDevice(resolvedDeviceId);
+            setActiveTarget(body.activeTargetKey ?? fallbackTarget ?? '');
           })
           .catch(() => { if (!disposed) setError(t('hostSwitcher.failed')); });
         return () => { disposed = true; };
       }, [t]);
 
-      if (devices.length < 2) return null;
-      const style = {
-        display: 'flex', alignItems: 'center', gap: 6, padding: '2px 4px',
-        color: 'var(--dsw-alias-label-secondary)', fontSize: 12,
+      useEffect(() => {
+        if (!open) return undefined;
+        const onPointerDown = (event) => {
+          if (rootRef.current && !rootRef.current.contains(event.target)) setOpen(false);
+        };
+        const onKeyDown = (event) => {
+          if (event.key === 'Escape') setOpen(false);
+        };
+        document.addEventListener('mousedown', onPointerDown);
+        document.addEventListener('keydown', onKeyDown);
+        return () => {
+          document.removeEventListener('mousedown', onPointerDown);
+          document.removeEventListener('keydown', onKeyDown);
+        };
+      }, [open]);
+
+      const totalTargets = devices.reduce((sum, device) => sum + (device.profiles?.length || 1), 0);
+      if (totalTargets < 2) return null;
+
+      const currentDevice = devices.find((device) => device.id === activeDevice) || devices[0];
+      const currentProfiles = currentDevice?.profiles || [];
+      const currentProfile = currentProfiles.find((p) => p.targetKey === activeTarget) || currentProfiles[0];
+      const showProfileBadge = currentProfiles.length > 1 && currentProfile;
+
+      const activate = (nextKey) => {
+        if (!nextKey || nextKey === activeTarget) {
+          setOpen(false);
+          return;
+        }
+        setBusy(true);
+        setError('');
+        setOpen(false);
+        fetch(`/__dreammate/hosts/${encodeURIComponent(nextKey)}/activate`, {
+          method: 'POST',
+          credentials: 'same-origin',
+        }).then((response) => {
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          window.location.reload();
+        }).catch(() => {
+          setBusy(false);
+          setError(t('hostSwitcher.failed'));
+        });
       };
-      const selectStyle = {
-        maxWidth: 150, height: 28, padding: '0 6px', borderRadius: 6,
-        border: '1px solid var(--dsw-alias-border-l2)',
-        background: 'var(--dsw-alias-bg-layer-1, transparent)',
-        color: 'var(--dsw-alias-label-primary)', font: 'inherit',
-      };
-      return h('div', { style, title: error || undefined },
-        h('span', null, t('hostSwitcher.label')),
-        h('select', {
+
+      return h('div', { className: 'dm-hs', ref: rootRef },
+        h('style', null, HOST_SWITCHER_STYLE),
+        open ? h('div', { className: 'dm-hs-popover', role: 'menu', 'aria-label': t('hostSwitcher.menuTitle') },
+          h('div', { className: 'dm-hs-head' }, t('hostSwitcher.menuTitle')),
+          devices.map((device) => {
+            const profiles = device.profiles || [];
+            if (profiles.length <= 1) {
+              const target = profiles[0];
+              const isActive = target && target.targetKey === activeTarget;
+              return h('button', {
+                key: device.id,
+                type: 'button',
+                role: 'menuitemradio',
+                'aria-checked': isActive ? 'true' : 'false',
+                className: `dm-hs-row${isActive ? ' dm-hs-row-active' : ''}`,
+                disabled: busy,
+                onClick: () => { if (target) activate(target.targetKey); },
+              },
+                h('span', { className: 'dm-hs-group-title' },
+                  h('span', { className: 'dm-hs-icon' }, hostIconSvg()),
+                  h('span', { className: 'dm-hs-group-title-text' }, device.label),
+                ),
+                isActive ? h('span', { className: 'dm-hs-dot', 'aria-hidden': 'true' }) : null,
+              );
+            }
+            return h('div', { key: device.id, className: 'dm-hs-group' },
+              h('div', { className: 'dm-hs-group-title' },
+                h('span', { className: 'dm-hs-icon' }, hostIconSvg()),
+                h('span', { className: 'dm-hs-group-title-text' }, device.label),
+              ),
+              h('div', { className: 'dm-hs-chips' },
+                profiles.map((profile) => {
+                  const isActive = profile.targetKey === activeTarget;
+                  return h('button', {
+                    key: profile.targetKey,
+                    type: 'button',
+                    role: 'menuitemradio',
+                    'aria-checked': isActive ? 'true' : 'false',
+                    className: `dm-hs-chip${isActive ? ' dm-hs-chip-active' : ''}`,
+                    disabled: busy,
+                    onClick: () => activate(profile.targetKey),
+                  },
+                    isActive ? h('span', { className: 'dm-hs-dot', 'aria-hidden': 'true' }) : null,
+                    h('span', null, profile.label),
+                    profile.mode === 'shell' ? h('span', { className: 'dm-hs-chip-tag' }, t('hostSwitcher.uiBadge')) : null,
+                  );
+                }),
+              ),
+            );
+          }),
+          error ? h('div', { className: 'dm-hs-err', role: 'alert' }, error) : null,
+        ) : null,
+        h('button', {
+          type: 'button',
+          className: 'dm-hs-trigger',
           'aria-label': t('hostSwitcher.label'),
-          style: selectStyle,
-          value: active,
+          'aria-haspopup': 'menu',
+          'aria-expanded': open ? 'true' : 'false',
+          title: error || `${currentDevice?.label ?? ''}${showProfileBadge ? ` · ${currentProfile.label}` : ''}`,
           disabled: busy,
-          onChange: (event) => {
-            const next = event.target.value;
-            if (!next || next === active) return;
-            setBusy(true);
-            setError('');
-            fetch(`/__dreammate/hosts/${encodeURIComponent(next)}/activate`, {
-              method: 'POST',
-              credentials: 'same-origin',
-            }).then((response) => {
-              if (!response.ok) throw new Error(`HTTP ${response.status}`);
-              window.location.reload();
-            }).catch(() => {
-              setBusy(false);
-              setError(t('hostSwitcher.failed'));
-            });
-          },
+          onClick: () => setOpen((v) => !v),
         },
-          devices.map((device) => h('option', { key: device.id, value: device.id }, device.label)),
+          h('span', { className: 'dm-hs-icon' }, hostIconSvg()),
+          h('span', { className: 'dm-hs-main' },
+            h('span', { className: 'dm-hs-device' }, busy ? t('hostSwitcher.switching') : (currentDevice?.label ?? '')),
+            !busy && showProfileBadge ? h('span', { className: 'dm-hs-badge' }, currentProfile.label) : null,
+          ),
+          h('span', { className: 'dm-hs-chev' }, chevronSvg()),
         ),
-        busy ? h('span', null, t('hostSwitcher.switching')) : null,
       );
     }
 

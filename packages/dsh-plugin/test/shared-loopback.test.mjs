@@ -1100,3 +1100,93 @@ test('applies unified WS mux slimming and history window to Host Switcher proxie
     await new Promise((resolve) => upstreamServer.close(resolve));
   }
 });
+
+test('isolates commandList and asset caches by dsh_dreammate_host cookie and passes /orchestrator untouched', async () => {
+  const hits = { cmdDesk: 0, cmdSa: 0, assetDesk: 0, assetSa: 0, orch: 0 };
+  const targetOf = (req) => String(req.headers.cookie ?? '').includes('mac--superagent') ? 'sa' : 'desk';
+  const upstreamServer = createServer((req, res) => {
+    const target = targetOf(req);
+    if (req.url === '/api/commands/list' && req.method === 'POST') {
+      if (target === 'sa') hits.cmdSa += 1; else hits.cmdDesk += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        type: 'result',
+        result: { value: [{ name: target === 'sa' ? 'sa-cmd' : 'desk-cmd', description: 'd'.repeat(300) }] },
+      }));
+      return;
+    }
+    if (req.url === '/assets/app.js' && req.method === 'GET') {
+      if (target === 'sa') hits.assetSa += 1; else hits.assetDesk += 1;
+      res.writeHead(200, { 'content-type': 'application/javascript', 'cache-control': 'public, max-age=3600' });
+      res.end(target === 'sa' ? 'console.log("superagent-bundle");'.repeat(40) : 'console.log("desk-bundle");'.repeat(40));
+      return;
+    }
+    if (req.url === '/orchestrator/api/state' && req.method === 'GET') {
+      hits.orch += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ target, runtime: 'ready', payload: 'x'.repeat(2000) }));
+      return;
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+  await new Promise((resolve) => upstreamServer.listen(0, '127.0.0.1', resolve));
+  const ctx = {
+    logger: { info() {}, warn() {} },
+    connection: {
+      trustedHosts: [],
+      admit: () => ({ peer: { id: 'p1', ctx: { effect: () => () => {} } } }),
+    },
+    webServer: { protocol: 'http:', server: upstreamServer },
+    typertGateway: {},
+    effect: (fn) => fn(),
+  };
+  const probe = createServer();
+  await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve));
+  const port = probe.address().port;
+  await new Promise((resolve) => probe.close(resolve));
+
+  const dispose = await apply(ctx, { host: '127.0.0.1', port, logStats: false });
+  const decode = (res) => (res.headers['content-encoding'] === 'br' ? brotliDecompressSync(res.body) : res.body).toString('utf8');
+  try {
+    const cmdBody = '{"type":"client-request","rpcId":"1","method":"commands/list","payload":{"args":{}}}';
+    const cDesk = JSON.parse(decode(await requestRaw(port, '/api/commands/list', {
+      method: 'POST', headers: { 'content-type': 'application/json', 'accept-encoding': 'br', cookie: 'dsh_dreammate_host=mac--desk' }, body: cmdBody,
+    })));
+    const cSa = JSON.parse(decode(await requestRaw(port, '/api/commands/list', {
+      method: 'POST', headers: { 'content-type': 'application/json', 'accept-encoding': 'br', cookie: 'dsh_dreammate_host=mac--superagent' }, body: cmdBody,
+    })));
+    const cSaCached = JSON.parse(decode(await requestRaw(port, '/api/commands/list', {
+      method: 'POST', headers: { 'content-type': 'application/json', 'accept-encoding': 'br', cookie: 'dsh_dreammate_host=mac--superagent' }, body: cmdBody,
+    })));
+    assert.equal(cDesk.result.value[0].name, 'desk-cmd');
+    assert.equal(cSa.result.value[0].name, 'sa-cmd');
+    assert.equal(cSaCached.result.value[0].name, 'sa-cmd');
+    assert.equal(hits.cmdDesk, 1);
+    assert.equal(hits.cmdSa, 1);
+
+    const aDesk = decode(await requestRaw(port, '/assets/app.js', {
+      headers: { 'accept-encoding': 'br', cookie: 'dsh_dreammate_host=mac--desk' },
+    }));
+    const aSa = decode(await requestRaw(port, '/assets/app.js', {
+      headers: { 'accept-encoding': 'br', cookie: 'dsh_dreammate_host=mac--superagent' },
+    }));
+    assert.match(aDesk, /desk-bundle/);
+    assert.match(aSa, /superagent-bundle/);
+    assert.equal(hits.assetDesk, 1);
+    assert.equal(hits.assetSa, 1);
+
+    const oSa = await requestRaw(port, '/orchestrator/api/state', {
+      headers: { 'accept-encoding': 'br', cookie: 'dsh_dreammate_host=mac--superagent' },
+    });
+    assert.equal(oSa.status, 200);
+    assert.equal(oSa.headers['content-encoding'], undefined);
+    const orchJson = JSON.parse(oSa.body.toString('utf8'));
+    assert.equal(orchJson.target, 'sa');
+    assert.equal(orchJson.payload.length, 2000);
+    assert.equal(hits.orch, 1);
+  } finally {
+    await dispose();
+    await new Promise((resolve) => upstreamServer.close(resolve));
+  }
+});

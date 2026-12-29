@@ -9,16 +9,23 @@ import {
   CONTROL_PATH,
   PROXY_PREFIX,
   activeDeviceId,
+  activeTarget,
+  activeTargetKey,
   apply,
   buildBootScript,
+  buildShellBootScript,
   createHostSwitcher,
   injectBootScript,
+  injectShellScripts,
   isDataPath,
+  isSwitcherPath,
   publicDevice,
+  publicTarget,
   resolveHostSwitcherConfig,
   SHELL_OWNED_STREAMS,
   upstreamTarget,
 } from '../src/host-switcher.js';
+import { gzipSync } from 'node:zlib';
 import { endpoint } from './helpers.mjs';
 
 const config = () => resolveHostSwitcherConfig({
@@ -344,4 +351,418 @@ test('DSH row registers control, proxy, upgrade, and index injection without lea
 test('control route names stay stable', () => {
   assert.equal(CONTROL_PATH, '/__dreammate/hosts');
   assert.equal(PROXY_PREFIX, '/__dreammate/proxy');
+});
+
+test('resolves nested device -> profile configs, local inheritance, credentials, and aliases', () => {
+  const resolved = resolveHostSwitcherConfig({
+    devices: [
+      {
+        id: 'mac',
+        label: 'Mac 笔记本',
+        local: true,
+        defaultProfile: 'desk',
+        profiles: [
+          { id: 'desk', label: 'Desk', url: 'http://127.0.0.1:3472' },
+          { id: 'superagent', label: 'SuperAgent', mode: 'shell', url: 'http://127.0.0.1:3082', token: 'sa-secret' },
+        ],
+      },
+      {
+        id: 'windows',
+        label: 'Windows · WSL',
+        token: 'win-shared',
+        defaultProfile: 'desk',
+        profiles: [
+          { id: 'desk', label: 'Desk', url: 'http://100.75.225.56:3088' },
+          { id: 'wsl-mate', label: 'WSL-mate', mode: 'shell', url: 'https://scott-pc-wsl.ts.net:3082' },
+        ],
+      },
+    ],
+  });
+  assert.equal(resolved.targets.length, 4);
+  assert.deepEqual(resolved.targets.map((t) => t.targetKey), [
+    'mac--desk',
+    'mac--superagent',
+    'windows--desk',
+    'windows--wsl-mate',
+  ]);
+  // Only mac--desk is local; sibling profile mac--superagent MUST remain proxied.
+  assert.equal(resolved.targets[0].local, true);
+  assert.equal(resolved.targets[1].local, false);
+  assert.equal(resolved.targets[1].mode, 'shell');
+  // Device-level credential inherited by child profiles.
+  assert.equal(resolved.targets[2].token, 'win-shared');
+  assert.equal(resolved.targets[3].token, 'win-shared');
+  assert.equal(resolved.targets[3].mode, 'shell');
+  // Public serialization strips credentials.
+  const pub = publicDevice(resolved.devices[1]);
+  assert.equal(JSON.stringify(pub).includes('win-shared'), false);
+  assert.equal(pub.defaultProfile, 'desk');
+  assert.deepEqual(pub.profiles.map((p) => p.targetKey), ['windows--desk', 'windows--wsl-mate']);
+  assert.equal(JSON.stringify(publicTarget(resolved.targets[1])).includes('sa-secret'), false);
+  // Cookie resolution: exact key, legacy device id alias, and fallback.
+  assert.equal(activeTargetKey({ headers: { cookie: 'dsh_dreammate_host=mac--superagent' } }, resolved), 'mac--superagent');
+  assert.equal(activeTargetKey({ headers: { cookie: 'dsh_dreammate_host=windows' } }, resolved), 'windows--desk');
+  assert.equal(activeTarget({ headers: { cookie: 'dsh_dreammate_host=windows' } }, resolved).deviceId, 'windows');
+  assert.equal(activeTargetKey({ headers: { cookie: 'dsh_dreammate_host=missing' } }, resolved), 'mac--desk');
+  // Invalid configs throw.
+  assert.throws(() => resolveHostSwitcherConfig({
+    devices: [{ id: 'a', profiles: [{ id: 'p', mode: 'bogus', url: 'http://a.test' }] }],
+  }), /must be "data" or "shell"/);
+  assert.throws(() => resolveHostSwitcherConfig({
+    devices: [{ id: 'a', defaultProfile: 'nope', profiles: [{ id: 'p', url: 'http://a.test' }] }],
+  }), /defaultProfile/);
+  assert.throws(() => resolveHostSwitcherConfig({
+    devices: [
+      { id: 'a', profiles: [{ id: 'b', url: 'http://a.test' }] },
+      { id: 'a--b', url: 'http://b.test' },
+    ],
+  }), /duplicate target key/);
+});
+
+test('boot patch proxies same-device non-local data profile and yields on shell mode', () => {
+  const resolved = resolveHostSwitcherConfig({
+    devices: [
+      {
+        id: 'mac',
+        local: true,
+        defaultProfile: 'desk',
+        profiles: [
+          { id: 'desk', url: 'http://127.0.0.1:3472' },
+          { id: 'alt', mode: 'data', url: 'http://127.0.0.1:3473', token: 't1' },
+          { id: 'superagent', mode: 'shell', url: 'http://127.0.0.1:3082', token: 't2' },
+        ],
+      },
+    ],
+  });
+  const runWithCookie = (cookie) => {
+    const calls = [];
+    class FakeWS { constructor(url) { calls.push(['ws', url]); } }
+    const window = {
+      location: { href: 'http://127.0.0.1:3472/', origin: 'http://127.0.0.1:3472', host: '127.0.0.1:3472' },
+      fetch(url) { calls.push(['fetch', String(url)]); },
+      WebSocket: FakeWS,
+    };
+    const ctx = vm.createContext({ window, document: { cookie }, location: window.location, URL, Request, encodeURIComponent, console });
+    vm.runInContext(buildBootScript(resolved).replace(/^<script>|<\/script>$/g, ''), ctx);
+    window.fetch('/api/session/list');
+    new window.WebSocket('/api/remote.mux');
+    return { window, calls };
+  };
+  const alt = runWithCookie('dsh_dreammate_host=mac--alt');
+  assert.deepEqual(alt.calls, [
+    ['fetch', `http://127.0.0.1:3472${PROXY_PREFIX}/mac--alt/api/session/list`],
+    ['ws', `http://127.0.0.1:3472${PROXY_PREFIX}/mac--alt/api/remote.mux`],
+  ]);
+  const shell = runWithCookie('dsh_dreammate_host=mac--superagent');
+  assert.deepEqual(shell.calls, [
+    ['fetch', '/api/session/list'],
+    ['ws', '/api/remote.mux'],
+  ]);
+  assert.equal(shell.window.__DSH_HOST_SWITCHER__.mode, 'shell');
+});
+
+test('shell boot script rewrites only /api/remote.mux WS and leaves HTTP paths untouched', () => {
+  const resolved = resolveHostSwitcherConfig({
+    devices: [
+      {
+        id: 'mac',
+        label: 'Mac',
+        local: true,
+        defaultProfile: 'desk',
+        profiles: [
+          { id: 'desk', label: 'Desk', url: 'http://127.0.0.1:3472' },
+          { id: 'superagent', label: 'SuperAgent', mode: 'shell', url: 'http://127.0.0.1:3082', token: 'sa-secret' },
+        ],
+      },
+    ],
+  });
+  const target = resolved.targets[1];
+  const calls = [];
+  class FakeWS { constructor(url) { calls.push(['ws', url]); } }
+  const window = {
+    location: { href: 'https://scott-mac.test:3080/', origin: 'https://scott-mac.test:3080', host: 'scott-mac.test:3080' },
+    fetch(url) { calls.push(['fetch', String(url)]); },
+    WebSocket: FakeWS,
+  };
+  const ctx = vm.createContext({ window, location: window.location, URL, encodeURIComponent, console });
+  vm.runInContext(buildShellBootScript(resolved, target).replace(/^<script>|<\/script>$/g, ''), ctx);
+  window.fetch('/orchestrator/api/state');
+  window.fetch('/api/session/list');
+  new window.WebSocket('/api/remote.mux');
+  new window.WebSocket('/orchestrator/ws');
+  window.__DSH_TRANSPORT__.createWebSocket('wss://scott-mac.test:3080/api/remote.mux');
+  assert.deepEqual(calls, [
+    ['fetch', '/orchestrator/api/state'],
+    ['fetch', '/api/session/list'],
+    ['ws', `https://scott-mac.test:3080${PROXY_PREFIX}/mac--superagent/api/remote.mux`],
+    ['ws', '/orchestrator/ws'],
+    ['ws', `wss://scott-mac.test:3080${PROXY_PREFIX}/mac--superagent/api/remote.mux`],
+  ]);
+  const html = injectShellScripts('<html><head><title>SA</title></head><body><div id="app"></div></body></html>', resolved, target);
+  assert.equal(html.includes('sa-secret'), false);
+  assert.match(html, /__dm_shell_switcher__/);
+  assert.ok(html.indexOf('__DSH_HOST_SWITCHER__') < html.indexOf('<title>'));
+  assert.ok(html.indexOf('__dm_shell_switcher__') > html.indexOf('<div id="app">'));
+});
+
+test('proxyShellHttp injects switcher into gzipped HTML, rewrites redirects, and passes /orchestrator verbatim', async t => {
+  const rawHtml = '<!doctype html><html><head><title>SA</title></head><body><main>ok</main></body></html>';
+  let seenAcceptEncoding;
+  const upstream = await endpoint(t, (request, response) => {
+    const url = new URL(request.url, 'http://upstream.test');
+    if (url.pathname === '/connect') {
+      response.writeHead(302, { 'set-cookie': 'sa_cookie=ok; Path=/' });
+      response.end();
+      return;
+    }
+    if (url.pathname === '/') {
+      seenAcceptEncoding = request.headers['accept-encoding'];
+      const gz = gzipSync(Buffer.from(rawHtml, 'utf8'));
+      response.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-encoding': 'gzip', etag: '"abc"' });
+      response.end(gz);
+      return;
+    }
+    if (url.pathname === '/orchestrator/api/state') {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ runtime: 'ready', detail: 'verbatim' }));
+      return;
+    }
+    if (url.pathname === '/redir') {
+      response.writeHead(302, { location: `http://${request.headers.host}/after` });
+      response.end();
+      return;
+    }
+    response.writeHead(404);
+    response.end('missing');
+  });
+  const resolved = resolveHostSwitcherConfig({
+    devices: [
+      {
+        id: 'mac',
+        label: 'Mac',
+        local: true,
+        defaultProfile: 'desk',
+        profiles: [
+          { id: 'desk', label: 'Desk', url: 'http://127.0.0.1:3472' },
+          { id: 'superagent', label: 'SuperAgent', mode: 'shell', url: upstream.url, token: 'sa-secret' },
+        ],
+      },
+    ],
+  });
+  const target = resolved.targets[1];
+  const switcher = createHostSwitcher(resolved);
+  const local = await endpoint(t, (request, response) => {
+    switcher.proxyShellHttp(request, response, target, request.url);
+  });
+
+  const htmlRes = await fetch(`${local.url}/`, { headers: { accept: 'text/html' } });
+  assert.equal(htmlRes.status, 200);
+  assert.equal(seenAcceptEncoding, 'identity');
+  assert.equal(htmlRes.headers.get('etag'), null);
+  assert.equal(htmlRes.headers.get('cache-control'), 'no-store');
+  const html = await htmlRes.text();
+  assert.match(html, /__DSH_HOST_SWITCHER__/);
+  assert.match(html, /__dm_shell_switcher__/);
+  assert.equal(html.includes('sa-secret'), false);
+
+  const orchRes = await fetch(`${local.url}/orchestrator/api/state`);
+  assert.equal(orchRes.status, 200);
+  assert.deepEqual(await orchRes.json(), { runtime: 'ready', detail: 'verbatim' });
+
+  const redirRes = await fetch(`${local.url}/redir`, { redirect: 'manual' });
+  assert.equal(redirRes.status, 302);
+  assert.equal(redirRes.headers.get('location'), '/after');
+});
+
+test('apply installs reversible shell request interceptors and respects admission and control paths', async t => {
+  const upstream = await endpoint(t, (request, response) => {
+    if (request.url?.startsWith('/connect')) {
+      response.writeHead(302, { 'set-cookie': 'sa=1; Path=/' });
+      response.end();
+      return;
+    }
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify({ from: 'shell-upstream', url: request.url }));
+  });
+
+  let localHits = 0;
+  let admitted = true;
+  const server = createServer((req, res) => {
+    localHits += 1;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ from: 'local', url: req.url }));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => {
+    server.closeAllConnections();
+    server.close(resolve);
+  }));
+  const port = server.address().port;
+  const routes = [];
+  const disposers = [];
+  const ctx = {
+    connection: { admit: () => (admitted ? { peer: {} } : { rejection: 401 }) },
+    webServer: {
+      protocol: 'http:',
+      server,
+      register(route) { routes.push(route); const d = () => {}; disposers.push(d); return d; },
+      registerUpgrade() { const d = () => {}; disposers.push(d); return d; },
+      tapIndex() { const d = () => {}; disposers.push(d); return d; },
+    },
+    effect(body) { const d = body(); disposers.push(d); },
+  };
+  await apply(ctx, {
+    devices: [
+      {
+        id: 'mac',
+        label: 'Mac',
+        local: true,
+        defaultProfile: 'desk',
+        profiles: [
+          { id: 'desk', label: 'Desk', url: `http://127.0.0.1:${port}` },
+          { id: 'superagent', label: 'SuperAgent', mode: 'shell', url: upstream.url, token: 'sa-secret' },
+        ],
+      },
+    ],
+  });
+
+  // Switcher control paths stay local.
+  assert.equal(isSwitcherPath('/__dreammate/hosts'), true);
+  assert.equal(isSwitcherPath('/orchestrator/api/state'), false);
+  const ctrlRes = await fetch(`http://127.0.0.1:${port}/__dreammate/hosts`, {
+    headers: { cookie: 'dsh_dreammate_host=mac--superagent' },
+  });
+  assert.deepEqual(await ctrlRes.json(), { from: 'local', url: '/__dreammate/hosts' });
+  assert.equal(localHits, 1);
+
+  // Admitted request with shell cookie proxies to shell upstream.
+  const shellRes = await fetch(`http://127.0.0.1:${port}/orchestrator/api/state`, {
+    headers: { cookie: 'dsh_dreammate_host=mac--superagent' },
+  });
+  assert.deepEqual(await shellRes.json(), { from: 'shell-upstream', url: '/orchestrator/api/state' });
+  assert.equal(localHits, 1);
+
+  // Unadmitted request falls through to local DSH handler (never uses upstream creds).
+  admitted = false;
+  const fallbackRes = await fetch(`http://127.0.0.1:${port}/orchestrator/api/state`, {
+    headers: { cookie: 'dsh_dreammate_host=mac--superagent' },
+  });
+  assert.deepEqual(await fallbackRes.json(), { from: 'local', url: '/orchestrator/api/state' });
+  assert.equal(localHits, 2);
+
+  // Disposing restores the original listener.
+  for (const d of disposers.reverse()) d();
+  admitted = true;
+  const afterDispose = await fetch(`http://127.0.0.1:${port}/orchestrator/api/state`, {
+    headers: { cookie: 'dsh_dreammate_host=mac--superagent' },
+  });
+  assert.deepEqual(await afterDispose.json(), { from: 'local', url: '/orchestrator/api/state' });
+  assert.equal(localHits, 3);
+
+  // Activate route supports both targetKey and legacy deviceId alias.
+  const activateByDevice = routes.find((r) => r.path === `${CONTROL_PATH}/mac/activate`);
+  const activateByKey = routes.find((r) => r.path === `${CONTROL_PATH}/mac--superagent/activate`);
+  assert.ok(activateByDevice);
+  assert.ok(activateByKey);
+  const resHeaders = {};
+  let body;
+  activateByKey.handler({ method: 'POST', headers: {} }, {
+    setHeader(k, v) { resHeaders[k] = v; },
+    writeHead() {},
+    end(v) { body = JSON.parse(v); },
+  });
+  assert.equal(body.activeTargetKey, 'mac--superagent');
+  assert.equal(body.activeProfileId, 'superagent');
+  assert.match(resHeaders['set-cookie'], /dsh_dreammate_host=mac--superagent/);
+});
+
+test('apply upgrades non-control WebSockets to shell target and restores listener on dispose', async t => {
+  const key = randomBytes(16).toString('base64');
+  const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+  let upstreamPath;
+  const upstreamSockets = new Set();
+  const upstream = createServer((req, res) => {
+    if (req.url?.startsWith('/connect')) {
+      res.writeHead(302, { 'set-cookie': 'sa=ok; Path=/' });
+      res.end();
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  upstream.on('upgrade', (req, socket) => {
+    upstreamSockets.add(socket);
+    socket.on('error', () => {});
+    socket.once('close', () => upstreamSockets.delete(socket));
+    upstreamPath = req.url;
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => {
+    for (const s of upstreamSockets) s.destroy();
+    upstream.closeAllConnections();
+    upstream.close(resolve);
+  }));
+
+  const server = createServer((_req, res) => { res.writeHead(404); res.end(); });
+  server.on('upgrade', (_req, socket) => {
+    socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+    socket.destroy();
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => {
+    server.closeAllConnections();
+    server.close(resolve);
+  }));
+  const port = server.address().port;
+  const disposers = [];
+  const ctx = {
+    connection: { admit: () => ({ peer: {} }) },
+    webServer: {
+      protocol: 'http:',
+      server,
+      register() { const d = () => {}; disposers.push(d); return d; },
+      registerUpgrade() { const d = () => {}; disposers.push(d); return d; },
+      tapIndex() { const d = () => {}; disposers.push(d); return d; },
+    },
+    effect(body) { const d = body(); disposers.push(d); },
+  };
+  await apply(ctx, {
+    devices: [
+      {
+        id: 'mac',
+        local: true,
+        defaultProfile: 'desk',
+        profiles: [
+          { id: 'desk', url: `http://127.0.0.1:${port}` },
+          { id: 'superagent', mode: 'shell', url: `http://127.0.0.1:${upstream.address().port}`, token: 'sa-secret' },
+        ],
+      },
+    ],
+  });
+
+  const wsReply = await new Promise((resolve, reject) => {
+    const socket = connect(port, '127.0.0.1', () => {
+      socket.write([
+        'GET /orchestrator/ws HTTP/1.1',
+        `Host: 127.0.0.1:${port}`,
+        'Cookie: dsh_dreammate_host=mac--superagent',
+        'Upgrade: websocket',
+        'Connection: Upgrade',
+        `Sec-WebSocket-Key: ${key}`,
+        'Sec-WebSocket-Version: 13',
+        '', '',
+      ].join('\r\n'));
+    });
+    let data = '';
+    socket.on('data', (chunk) => {
+      data += chunk.toString('utf8');
+      if (data.includes('\r\n\r\n')) { socket.destroy(); resolve(data); }
+    });
+    socket.on('error', reject);
+  });
+  assert.match(wsReply, /^HTTP\/1\.1 101 Switching Protocols/);
+  assert.equal(upstreamPath, '/orchestrator/ws');
+
+  for (const d of disposers.reverse()) d();
 });

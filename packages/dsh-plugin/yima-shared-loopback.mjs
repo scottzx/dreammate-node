@@ -44,6 +44,19 @@ export const inject = ['connection', 'connection.authentication', 'webServer', '
 
 const REMOTE_STREAM_MUX_PATH = '/api/remote.mux';
 const HOST_SWITCHER_PROXY_RE = /^\/__dreammate\/proxy\/[^/]+(\/.*)$/;
+const DEFAULT_HOST_SWITCHER_COOKIE = 'dsh_dreammate_host';
+
+function readHostSwitcherTarget(req, cookieName = DEFAULT_HOST_SWITCHER_COOKIE) {
+  const header = req?.headers?.cookie;
+  if (!header) return '';
+  for (const part of String(header).split(';')) {
+    const at = part.indexOf('=');
+    if (at <= 0) continue;
+    const key = part.slice(0, at).trim();
+    if (key === cookieName) return part.slice(at + 1).trim();
+  }
+  return '';
+}
 
 /** Strip the Host Switcher proxy mount (`/__dreammate/proxy/<id>`) when present. */
 export function unwrapProxiedPath(pathname) {
@@ -1474,13 +1487,17 @@ class SlimResponseCache {
   }
 }
 
-function requestCacheKey(req, body, encoding) {
+function requestCacheKey(req, body, encoding, targetScope = '') {
   const hash = createHash('sha1');
   hash.update(String(req.method ?? 'GET'));
   hash.update('\n');
   hash.update(String(req.url ?? '/'));
   hash.update('\n');
   hash.update(encoding);
+  if (targetScope) {
+    hash.update('\n');
+    hash.update(targetScope);
+  }
   if (body !== undefined) {
     hash.update('\n');
     hash.update(body);
@@ -1521,11 +1538,12 @@ function writeProxyError(res, status, message) {
  * transform, then encode the result off the event loop for the client.
  */
 async function proxySlimHttp(req, res, {
-  upstreamTarget, connection, slimConfig, compressionLevel, logger, logStats, route, cache,
+  upstreamTarget, connection, slimConfig, compressionLevel, logger, logStats, route, cache, hostSwitcherCookieName,
 }) {
   const transform = SLIM_TRANSFORMS[route.transform];
   const cacheTtlMs = route.cacheTtlMs ? slimConfig[route.cacheTtlMs] : 0;
   const targetEncoding = negotiateEncoding(req, slimConfig);
+  const targetScope = readHostSwitcherTarget(req, hostSwitcherCookieName);
   let requestBody;
   if (cacheTtlMs > 0) {
     // Never serve cached RPC data to an unauthenticated or untrusted-Host caller.
@@ -1546,7 +1564,7 @@ async function proxySlimHttp(req, res, {
   }
 
   const cacheKey = cacheTtlMs > 0
-    ? requestCacheKey(req, requestBody.toString('utf8'), targetEncoding)
+    ? requestCacheKey(req, requestBody.toString('utf8'), targetEncoding, targetScope)
     : undefined;
   const cached = cacheKey === undefined ? undefined : cache.get(cacheKey);
   if (cached !== undefined) {
@@ -1665,10 +1683,11 @@ async function proxySlimHttp(req, res, {
  * keeps the encoded body in memory while honoring ETag 304 and `no-store`.
  */
 async function proxyCompressedAsset(req, res, {
-  upstreamTarget, slimConfig, logger, logStats, cache,
+  upstreamTarget, slimConfig, logger, logStats, cache, hostSwitcherCookieName,
 }) {
   const targetEncoding = negotiateEncoding(req, slimConfig);
-  const cacheKey = `asset:${targetEncoding}:${req.url}`;
+  const targetScope = readHostSwitcherTarget(req, hostSwitcherCookieName);
+  const cacheKey = `asset:${targetScope}:${targetEncoding}:${req.url}`;
   const cached = cache.get(cacheKey);
   if (cached !== undefined) {
     const ifNoneMatch = req.headers['if-none-match'];
@@ -1803,6 +1822,9 @@ export function apply(ctx, config = {}) {
     ? config.compressionLevel
     : DEFAULT_COMPRESSION_LEVEL;
   const logStats = config.logStats !== false;
+  const hostSwitcherCookieName = typeof config.hostSwitcherCookieName === 'string' && config.hostSwitcherCookieName.trim()
+    ? config.hostSwitcherCookieName.trim()
+    : DEFAULT_HOST_SWITCHER_COOKIE;
   const gateway = ctx.typertGateway;
 
   return ctx.effect(async () => {
@@ -1871,6 +1893,7 @@ export function apply(ctx, config = {}) {
               logStats,
               route,
               cache: responseCache,
+              hostSwitcherCookieName,
             });
             return;
           }
@@ -1887,6 +1910,7 @@ export function apply(ctx, config = {}) {
               logger: ctx.logger,
               logStats,
               cache: responseCache,
+              hostSwitcherCookieName,
             });
             return;
           }
