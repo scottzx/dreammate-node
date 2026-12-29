@@ -147,10 +147,78 @@ test('normalizeImportDevices accepts discover candidate output', () => {
   const devices = normalizeImportDevices({
     candidates: [
       { id: 'scott-pc-wsl', label: 'scott-pc-wsl', ipv4: '100.75.225.56', dshPorts: [3088], suggestedUrl: 'http://100.75.225.56:3088', configured: false },
+      { id: 'wsl-mate', label: 'wsl-mate', ipv4: '100.75.225.56', dshPorts: [3082], suggestedUrl: 'http://100.75.225.56:3082', suggestedMode: 'shell', configured: false },
       { id: 'dead', label: 'dead', ipv4: '100.0.0.1', dshPorts: [] },
     ],
   });
-  assert.equal(devices.length, 1);
+  assert.equal(devices.length, 2);
   assert.equal(devices[0].id, 'scott-pc-wsl');
   assert.equal(devices[0].url, 'http://100.75.225.56:3088');
+  assert.equal(devices[1].mode, 'shell');
+});
+
+test('host add/remove/local manage nested --target-profile and promote legacy flat devices', async () => {
+  await withFixture(async (home, file) => {
+    // Promoting legacy flat `mac` device into nested profiles keeps original entry as `default`.
+    const addSa = await runHost([
+      'add', '--id', 'mac',
+      '--target-profile', 'superagent',
+      '--profile-label', 'SuperAgent',
+      '--mode', 'shell',
+      '--url', 'http://127.0.0.1:3082',
+      '--token-file', '/tmp/sa-tok',
+    ], home);
+    assert.equal(addSa.code, 0, addSa.stderr);
+    const addOut = JSON.parse(addSa.stdout) as { promotedFromFlat: boolean; devices: Array<{ id: string; profiles?: Array<{ id: string; mode?: string; local?: boolean }> }> };
+    assert.equal(addOut.promotedFromFlat, true);
+    const parsed = parseHostSwitcherDevices(await readFile(file, 'utf8'));
+    const mac = parsed.find((d) => d.id === 'mac')!;
+    assert.equal(mac.defaultProfile, 'default');
+    assert.deepEqual(mac.profiles?.map((p) => p.id), ['default', 'superagent']);
+    assert.equal(mac.profiles?.[0].local, true);
+    assert.equal(mac.profiles?.[1].mode, 'shell');
+    assert.equal(mac.profiles?.[1].tokenFile, '/tmp/sa-tok');
+    assert.equal(mac.profiles?.[1].local, undefined);
+
+    // Duplicate profile id is rejected without modifying file.
+    const before = await readFile(file, 'utf8');
+    const dup = await runHost(['add', '--id', 'mac', '--target-profile', 'superagent', '--url', 'http://127.0.0.1:3082'], home);
+    assert.equal(dup.code, 2);
+    assert.equal(await readFile(file, 'utf8'), before);
+
+    // Round-trip preserves nested profiles alongside flat devices.
+    const rewritten = writeHostSwitcherDevices(before, parsed);
+    assert.deepEqual(parseHostSwitcherDevices(rewritten), parsed);
+
+    // Remove a single profile keeps the device and remaining profile.
+    const rmProf = await runHost(['remove', 'mac', '--target-profile', 'superagent'], home);
+    assert.equal(rmProf.code, 0, rmProf.stderr);
+    const afterRm = parseHostSwitcherDevices(await readFile(file, 'utf8'));
+    assert.deepEqual(afterRm.find((d) => d.id === 'mac')?.profiles?.map((p) => p.id), ['default']);
+
+    // Refuses removing the last profile.
+    const rmLast = await runHost(['remove', 'mac', '--target-profile', 'default'], home);
+    assert.equal(rmLast.code, 2);
+  });
+});
+
+test('host local updates local flag on specific target profile', async () => {
+  await withFixture(async (home, file) => {
+    const add = await runHost([
+      'add', '--id', 'windows',
+      '--target-profile', 'wsl-mate',
+      '--mode', 'shell',
+      '--url', 'https://scott-pc-wsl.ts.net:3082',
+    ], home);
+    assert.equal(add.code, 0, add.stderr);
+    const loc = await runHost(['local', 'windows', '--target-profile', 'wsl-mate'], home);
+    assert.equal(loc.code, 0, loc.stderr);
+    const devices = parseHostSwitcherDevices(await readFile(file, 'utf8'));
+    const mac = devices.find((d) => d.id === 'mac')!;
+    const win = devices.find((d) => d.id === 'windows')!;
+    assert.equal(mac.local, undefined);
+    assert.equal(win.local, true);
+    assert.equal(win.profiles?.find((p) => p.id === 'default')?.local, undefined);
+    assert.equal(win.profiles?.find((p) => p.id === 'wsl-mate')?.local, true);
+  });
 });

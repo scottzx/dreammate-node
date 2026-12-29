@@ -16,8 +16,8 @@ import { loadDirectory } from './node-directory.js';
 
 const execFileAsync = promisify(execFile);
 
-/** 缺省按这套端口顺序探（3088 是 WSL Host 的惯例，3080 是 dsh web 默认）。 */
-export const DEFAULT_DISCOVER_PORTS = [3088, 3080];
+/** 缺省按这套端口顺序探（3088 是 WSL Host 惯例，3080 是 dsh web 默认，3082 是 SuperAgent/WSL-mate 默认）。 */
+export const DEFAULT_DISCOVER_PORTS = [3088, 3080, 3082];
 
 export interface HostCandidate {
   id: string;
@@ -28,7 +28,9 @@ export interface HostCandidate {
   os?: string;
   sources: string[];
   dshPorts: number[];
+  superagentPorts?: number[];
   suggestedUrl?: string;
+  suggestedMode?: 'shell';
   configured?: boolean;
 }
 
@@ -137,6 +139,30 @@ export function probeDshPort(ipv4: string, port: number, timeoutMs = 800): Promi
   });
 }
 
+/** 探一个 IPv4:端口 是否提供 SuperAgent 的 /orchestrator/api/state 健康状态。 */
+export function probeSuperAgentPort(ipv4: string, port: number, timeoutMs = 800): Promise<boolean> {
+  return new Promise((resolve) => {
+    const req = httpRequest({ host: ipv4, port, path: '/orchestrator/api/state', method: 'GET', timeout: timeoutMs }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk: string) => { if (body.length < 8192) body += chunk; });
+      res.on('end', () => {
+        if (res.statusCode !== 200) { resolve(false); return; }
+        try {
+          const parsed = JSON.parse(body);
+          resolve(parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed));
+        } catch {
+          resolve(false);
+        }
+      });
+      res.on('error', () => resolve(false));
+    });
+    req.on('timeout', () => { req.destroy(); resolve(false); });
+    req.on('error', () => resolve(false));
+    req.end();
+  });
+}
+
 export interface DiscoverOptions {
   sources?: 'tailnet' | 'nodes' | 'all';
   ports?: number[];
@@ -180,11 +206,21 @@ export async function discoverHostCandidates(options: DiscoverOptions = {}): Pro
   const candidates = [...merged.values()];
   await Promise.all(candidates.map(async (c) => {
     const found: number[] = [];
+    const superagentPorts: number[] = [];
     for (const port of ports) {
-      if (await probeDshPort(c.ipv4, port, timeoutMs)) found.push(port);
+      if (await probeDshPort(c.ipv4, port, timeoutMs)) {
+        found.push(port);
+        if (await probeSuperAgentPort(c.ipv4, port, timeoutMs)) {
+          superagentPorts.push(port);
+        }
+      }
     }
     c.dshPorts = found;
-    if (found.length > 0) c.suggestedUrl = `http://${c.ipv4}:${found[0]}`;
+    if (superagentPorts.length > 0) c.superagentPorts = superagentPorts;
+    if (found.length > 0) {
+      c.suggestedUrl = `http://${c.ipv4}:${found[0]}`;
+      if (superagentPorts.includes(found[0])) c.suggestedMode = 'shell';
+    }
     c.configured = options.configuredHosts?.has(c.ipv4) === true;
   }));
   return candidates;

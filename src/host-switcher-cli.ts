@@ -1,5 +1,5 @@
 /**
- * `dreammate-node host` — 管理 DSH Host 切换器（dreammate-host-switcher）的设备列表。
+ * `dreammate-node host` — 管理 DSH Host 切换器（dreammate-host-switcher）的设备与 profile 列表。
  *
  * 设备列表保存在 DSH profile 的用户 patch 层 cordis.patch.yml 的
  * `dreammate-host-switcher` 行里。这里直接改那一份 YAML 文本：只动 `devices:`
@@ -12,30 +12,42 @@ import { parseArgs } from 'node:util';
 import { cliError } from './cli-process.js';
 import { DEFAULT_DISCOVER_PORTS, discoverHostCandidates } from './host-switcher-discovery.js';
 
-export const HOST_USAGE = `dreammate-node host — 管理 DSH Host 切换器（Host Switcher）的设备列表
+export const HOST_USAGE = `dreammate-node host — 管理 DSH Host 切换器（Host Switcher）的设备与 profile 列表
 
-  list                                列出已配置的设备（JSON）
-  add --id ID --url URL [--label NAME]  添加一台设备
+  list                                列出已配置的设备与 profile（JSON）
+  add --id ID --url URL [--label NAME]
+      [--target-profile PROFILE_ID [--profile-label NAME] [--mode data|shell]]
+      [--default-profile PROFILE_ID]
       [--token-file PATH | --token TOKEN | --cookie COOKIE] [--local]
-  remove ID                           移除一台设备
-  local ID                            把该设备设为本地设备（local: true）
-  discover [--source tailnet|nodes|all] [--ports 3088,3080] [--add]
+                                      添加设备；带 --target-profile 时在该设备下添加/升级 profile
+  remove ID [--target-profile PROFILE_ID]
+                                      移除整台设备，或仅移除其下指定 profile
+  local ID [--target-profile PROFILE_ID]
+                                      把该设备（及可选 profile）设为本地壳（local: true）
+  discover [--source tailnet|nodes|all] [--ports 3088,3080,3082] [--add]
                                       从 tailnet / dreammate node 地址簿发现候选设备，
-                                      探 DSH web 端口；--add 把未配置且探到的候选直接加入
+                                      探 DSH web 端口与 SuperAgent 端口；--add 把未配置且探到的候选直接加入
   import --file FILE [--replace]       批量导入设备（JSON 数组、{devices:[...]} 或 discover 输出）
                                       同 id 已存在时默认跳过，--replace 才覆盖
 
 配置写在 DSH profile 的用户 patch 层：$DSH_HOME/profiles/<profile>/cordis.patch.yml
-的 dreammate-host-switcher 行（--profile 默认 desk；--file / --patch-file 可直接给文件路径；
+的 dreammate-host-switcher 行（--profile 默认 desk，指代要编辑的本机配置；
+--target-profile 指代目标设备上的 profile id；--file / --patch-file 可直接给文件路径；
 import 的 --file 是导入的 JSON 文件）。
 改完该行会被 DSH 的配置热重载，无需重启。
 --token / --token-file / --cookie 三选一：tokenFile 是 Host 进程读取的凭据文件。
---local 说明这台就是当前 Host（url 仍要填，供启动脚本与代理拼地址）。`;
+--local 说明这台/这个 profile 就是当前壳进程（url 仍要填，供启动脚本与代理拼地址）。
+--mode shell 表示整站同源反代（用于 SuperAgent / WSL-mate 等异构 profile），
+仅放行 /orchestrator 等页面与插件路由，对话流仍保持远程瘦身；默认 data。`;
 
 const OPTIONS = {
   id: { type: 'string' },
   label: { type: 'string' },
   url: { type: 'string' },
+  mode: { type: 'string' },
+  'target-profile': { type: 'string' },
+  'profile-label': { type: 'string' },
+  'default-profile': { type: 'string' },
   token: { type: 'string' },
   'token-file': { type: 'string' },
   cookie: { type: 'string' },
@@ -50,14 +62,30 @@ const OPTIONS = {
   help: { type: 'boolean', short: 'h' },
 } as const;
 
-export interface HostSwitcherDevice {
+export type HostSwitcherMode = 'data' | 'shell';
+
+export interface HostSwitcherProfile {
   id: string;
   label?: string;
   url: string;
   local?: boolean;
+  mode?: HostSwitcherMode;
   token?: string;
   tokenFile?: string;
   cookie?: string;
+}
+
+export interface HostSwitcherDevice {
+  id: string;
+  label?: string;
+  url?: string;
+  local?: boolean;
+  mode?: HostSwitcherMode;
+  defaultProfile?: string;
+  token?: string;
+  tokenFile?: string;
+  cookie?: string;
+  profiles?: HostSwitcherProfile[];
 }
 
 /** $DSH_HOME，缺省 ~/.dsh（与 DSH 的默认目录一致）。 */
@@ -116,7 +144,21 @@ function findBlock(lines: string[]): { start: number; end: number } | undefined 
   return { start, end };
 }
 
-/** 从 host-switcher 区块里读出 devices 列表（只认本模块写出的那套标量写法）。 */
+function normalizeParsedProfile(raw: Record<string, unknown>): HostSwitcherProfile {
+  const profile: HostSwitcherProfile = {
+    id: String(raw.id ?? ''),
+    url: String(raw.url ?? ''),
+  };
+  if (typeof raw.label === 'string' && raw.label !== '') profile.label = raw.label;
+  if (raw.local === true) profile.local = true;
+  if (raw.mode === 'data' || raw.mode === 'shell') profile.mode = raw.mode;
+  if (typeof raw.token === 'string') profile.token = raw.token;
+  if (typeof raw.tokenFile === 'string') profile.tokenFile = raw.tokenFile;
+  if (typeof raw.cookie === 'string') profile.cookie = raw.cookie;
+  return profile;
+}
+
+/** 从 host-switcher 区块里读出 devices 列表（支持平铺 devices 和嵌套 profiles）。 */
 export function parseHostSwitcherDevices(text: string): HostSwitcherDevice[] {
   const lines = text.split(/\r?\n/);
   const block = findBlock(lines);
@@ -125,30 +167,68 @@ export function parseHostSwitcherDevices(text: string): HostSwitcherDevice[] {
   const di = slice.findIndex((line) => /^\s+devices:\s*$/.test(line));
   if (di < 0) return [];
   const headerIndent = /^(\s*)/.exec(slice[di])![1].length;
-  const devices: HostSwitcherDevice[] = [];
+  const devices: Array<Record<string, unknown>> = [];
   let current: Record<string, unknown> | undefined;
+  let profilesIndent: number | undefined;
+  let currentProfile: Record<string, unknown> | undefined;
+
   for (let i = di + 1; i < slice.length; i += 1) {
     const line = slice[i];
-    if (line.trim() === '') continue;
+    if (line.trim() === '' || /^\s*#/.test(line)) continue;
     const indent = /^(\s*)/.exec(line)![1].length;
     if (indent <= headerIndent) break;
+
+    if (profilesIndent !== undefined && indent > profilesIndent && current !== undefined) {
+      const pItem = /^\s*- (.*)$/.exec(line);
+      if (pItem) {
+        currentProfile = {};
+        const arr = (current.profiles as Array<Record<string, unknown>>);
+        arr.push(currentProfile);
+        assignKey(currentProfile, pItem[1]);
+        continue;
+      }
+      if (currentProfile !== undefined) {
+        assignKey(currentProfile, line.trim());
+        continue;
+      }
+    }
+
     const item = /^\s*- (.*)$/.exec(line);
-    if (item) {
+    if (item && (profilesIndent === undefined || indent <= profilesIndent)) {
+      profilesIndent = undefined;
+      currentProfile = undefined;
       current = {};
-      devices.push(current as unknown as HostSwitcherDevice);
+      devices.push(current);
       assignKey(current, item[1]);
       continue;
     }
-    if (current !== undefined) assignKey(current, line.trim());
+
+    if (current !== undefined) {
+      if (/^\s+profiles:\s*$/.test(line)) {
+        profilesIndent = indent;
+        currentProfile = undefined;
+        current.profiles = [];
+        continue;
+      }
+      profilesIndent = undefined;
+      currentProfile = undefined;
+      assignKey(current, line.trim());
+    }
   }
-  return devices.map((raw) => {
-    const d = raw as unknown as Record<string, unknown>;
-    const device: HostSwitcherDevice = { id: String(d.id ?? ''), url: String(d.url ?? '') };
+
+  return devices.map((d) => {
+    const device: HostSwitcherDevice = { id: String(d.id ?? '') };
+    if (typeof d.url === 'string' && d.url !== '') device.url = d.url;
     if (typeof d.label === 'string' && d.label !== '') device.label = d.label;
     if (d.local === true) device.local = true;
+    if (d.mode === 'data' || d.mode === 'shell') device.mode = d.mode;
+    if (typeof d.defaultProfile === 'string' && d.defaultProfile !== '') device.defaultProfile = d.defaultProfile;
     if (typeof d.token === 'string') device.token = d.token;
     if (typeof d.tokenFile === 'string') device.tokenFile = d.tokenFile;
     if (typeof d.cookie === 'string') device.cookie = d.cookie;
+    if (Array.isArray(d.profiles)) {
+      device.profiles = (d.profiles as Array<Record<string, unknown>>).map(normalizeParsedProfile);
+    }
     return device;
   });
 }
@@ -157,14 +237,31 @@ function renderDevices(devices: HostSwitcherDevice[], indent: string): string[] 
   const out = [`${indent}devices:`];
   const pad = `${indent}  `;
   const field = `${indent}    `;
+  const profPad = `${field}  `;
+  const profField = `${profPad}  `;
   for (const d of devices) {
     out.push(`${pad}- id: ${quote(d.id)}`);
     if (d.label !== undefined) out.push(`${field}label: ${quote(d.label)}`);
     if (d.local === true) out.push(`${field}local: true`);
-    out.push(`${field}url: ${quote(d.url)}`);
+    if (d.defaultProfile !== undefined) out.push(`${field}defaultProfile: ${quote(d.defaultProfile)}`);
+    if (d.mode !== undefined) out.push(`${field}mode: ${quote(d.mode)}`);
+    if (d.url !== undefined) out.push(`${field}url: ${quote(d.url)}`);
     if (d.token !== undefined) out.push(`${field}token: ${quote(d.token)}`);
     if (d.tokenFile !== undefined) out.push(`${field}tokenFile: ${quote(d.tokenFile)}`);
     if (d.cookie !== undefined) out.push(`${field}cookie: ${quote(d.cookie)}`);
+    if (Array.isArray(d.profiles) && d.profiles.length > 0) {
+      out.push(`${field}profiles:`);
+      for (const p of d.profiles) {
+        out.push(`${profPad}- id: ${quote(p.id)}`);
+        if (p.label !== undefined) out.push(`${profField}label: ${quote(p.label)}`);
+        if (p.local === true) out.push(`${profField}local: true`);
+        if (p.mode !== undefined) out.push(`${profField}mode: ${quote(p.mode)}`);
+        out.push(`${profField}url: ${quote(p.url)}`);
+        if (p.token !== undefined) out.push(`${profField}token: ${quote(p.token)}`);
+        if (p.tokenFile !== undefined) out.push(`${profField}tokenFile: ${quote(p.tokenFile)}`);
+        if (p.cookie !== undefined) out.push(`${profField}cookie: ${quote(p.cookie)}`);
+      }
+    }
   }
   return out;
 }
@@ -205,16 +302,64 @@ function validateUrl(raw: string): string {
   return url.href.replace(/\/$/, '');
 }
 
+function validateId(id: string, fieldName: string): void {
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(id) || id.length > 64) {
+    throw new Error(`${fieldName} ${JSON.stringify(id)} is invalid（字母数字开头，只用 A-Za-z0-9_.-，<=64 字符）`);
+  }
+}
+
+function validateMode(raw: string | undefined): HostSwitcherMode | undefined {
+  if (raw === undefined) return undefined;
+  if (raw !== 'data' && raw !== 'shell') throw new Error('--mode 必须是 data 或 shell');
+  return raw;
+}
+
+function validateLabel(label: string | undefined, fieldName: string): void {
+  if (label !== undefined && (label.length === 0 || label.length > 128 || /[\u0000-\u001f]/.test(label))) {
+    throw new Error(`${fieldName} 必须是非空、无控制字符、不超过 128 字符的文本`);
+  }
+}
+
+function validateCreds(item: { token?: string; tokenFile?: string; cookie?: string }): void {
+  const creds = [item.token, item.tokenFile, item.cookie].filter((v) => v !== undefined);
+  if (creds.length > 1) throw new Error('--token / --token-file / --cookie 只能三选一');
+}
+
+function validateProfile(profile: HostSwitcherProfile): HostSwitcherProfile {
+  validateId(profile.id, 'profile id');
+  validateLabel(profile.label, '--profile-label');
+  validateMode(profile.mode);
+  validateCreds(profile);
+  return { ...profile, url: validateUrl(profile.url) };
+}
+
 /** Same shape the host-switcher plugin's resolveHostSwitcherConfig enforces. */
 function validateDevice(device: HostSwitcherDevice): HostSwitcherDevice {
-  if (!/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(device.id) || device.id.length > 64) {
-    throw new Error(`device id ${JSON.stringify(device.id)} is invalid（字母数字开头，只用 A-Za-z0-9_.-，<=64 字符）`);
+  validateId(device.id, 'device id');
+  validateLabel(device.label, '--label');
+  validateMode(device.mode);
+  validateCreds(device);
+  if (Array.isArray(device.profiles) && device.profiles.length > 0) {
+    const seen = new Set<string>();
+    const profiles = device.profiles.map((p) => {
+      const validated = validateProfile(p);
+      if (seen.has(validated.id)) throw new Error(`profile id 已存在: ${validated.id}`);
+      seen.add(validated.id);
+      return validated;
+    });
+    if (device.defaultProfile !== undefined) {
+      validateId(device.defaultProfile, '--default-profile');
+      if (!seen.has(device.defaultProfile)) {
+        throw new Error(`--default-profile ${device.defaultProfile} 不在 profiles 列表中`);
+      }
+    }
+    return {
+      ...device,
+      ...(device.url !== undefined ? { url: validateUrl(device.url) } : {}),
+      profiles,
+    };
   }
-  if (device.label !== undefined && (device.label.length === 0 || device.label.length > 128 || /[\u0000-\u001f]/.test(device.label))) {
-    throw new Error('--label 必须是非空、无控制字符、不超过 128 字符的文本');
-  }
-  const creds = [device.token, device.tokenFile, device.cookie].filter((v) => v !== undefined);
-  if (creds.length > 1) throw new Error('--token / --token-file / --cookie 只能三选一');
+  if (!device.url) throw new Error('设备需要 --url 或 profiles');
   return { ...device, url: validateUrl(device.url) };
 }
 
@@ -231,6 +376,8 @@ export async function runHostSwitcherCli(argv: string[]): Promise<number> {
     const command = positionals[0];
     const file = values['patch-file'] ?? (command === 'import' ? undefined : values.file)
       ?? hostSwitcherPatchFile(values.profile ?? process.env.DSH_PROFILE?.trim() ?? 'desk');
+    const targetProfileId = values['target-profile'];
+    const mode = validateMode(values.mode);
 
     if (command === 'list') {
       if (positionals.length !== 1) throw new Error('host list 不接受位置参数');
@@ -244,12 +391,78 @@ export async function runHostSwitcherCli(argv: string[]): Promise<number> {
       if (!values.id || !values.url) throw new Error('host add 需要 --id 和 --url');
       const text = readFileOrDie(file);
       const devices = parseHostSwitcherDevices(text);
+
+      if (targetProfileId !== undefined) {
+        const newProfile = validateProfile({
+          id: targetProfileId,
+          url: values.url,
+          ...(values['profile-label'] !== undefined ? { label: values['profile-label'] } : {}),
+          ...(values.local ? { local: true } : {}),
+          ...(mode !== undefined ? { mode } : {}),
+          ...(values.token !== undefined ? { token: values.token } : {}),
+          ...(values['token-file'] !== undefined ? { tokenFile: values['token-file'] } : {}),
+          ...(values.cookie !== undefined ? { cookie: values.cookie } : {}),
+        });
+        const existingIndex = devices.findIndex((d) => d.id === values.id);
+        let next: HostSwitcherDevice[];
+        let promotedFromFlat = false;
+        if (existingIndex < 0) {
+          const device = validateDevice({
+            id: values.id,
+            ...(values.label !== undefined ? { label: values.label } : {}),
+            ...(values.local ? { local: true } : {}),
+            defaultProfile: values['default-profile'] ?? targetProfileId,
+            profiles: [newProfile],
+          });
+          next = [...devices, device];
+        } else {
+          const existing = devices[existingIndex];
+          let existingProfiles: HostSwitcherProfile[];
+          let defaultProfile = existing.defaultProfile;
+          if (Array.isArray(existing.profiles) && existing.profiles.length > 0) {
+            existingProfiles = [...existing.profiles];
+          } else {
+            promotedFromFlat = true;
+            const promotedId = existing.defaultProfile ?? 'default';
+            if (promotedId === targetProfileId) {
+              throw new Error(`profile id 已存在: ${targetProfileId}（原有平铺设备已占默认 id ${promotedId}）`);
+            }
+            existingProfiles = [{
+              id: promotedId,
+              label: existing.label ?? promotedId,
+              url: existing.url ?? '',
+              ...(existing.local ? { local: true } : {}),
+              ...(existing.mode ? { mode: existing.mode } : {}),
+              ...(existing.token !== undefined ? { token: existing.token } : {}),
+              ...(existing.tokenFile !== undefined ? { tokenFile: existing.tokenFile } : {}),
+              ...(existing.cookie !== undefined ? { cookie: existing.cookie } : {}),
+            }];
+            defaultProfile = promotedId;
+          }
+          if (existingProfiles.some((p) => p.id === targetProfileId)) {
+            throw new Error(`profile id 已存在: ${values.id}/${targetProfileId}`);
+          }
+          const updated: HostSwitcherDevice = validateDevice({
+            id: existing.id,
+            ...(values.label !== undefined ? { label: values.label } : existing.label !== undefined ? { label: existing.label } : {}),
+            ...(existing.local || values.local ? { local: true } : {}),
+            defaultProfile: values['default-profile'] ?? defaultProfile,
+            profiles: [...existingProfiles, newProfile],
+          });
+          next = devices.map((d, i) => (i === existingIndex ? updated : d));
+        }
+        writeFileSync(file, writeHostSwitcherDevices(text, next), 'utf8');
+        console.log(JSON.stringify({ ok: true, file, promotedFromFlat, devices: next }, null, 2));
+        return 0;
+      }
+
       if (devices.some((d) => d.id === values.id)) throw new Error(`device id 已存在: ${values.id}`);
       const device: HostSwitcherDevice = {
         id: values.id,
         url: values.url,
         ...(values.label !== undefined ? { label: values.label } : {}),
         ...(values.local ? { local: true } : {}),
+        ...(mode !== undefined ? { mode } : {}),
         ...(values.token !== undefined ? { token: values.token } : {}),
         ...(values['token-file'] !== undefined ? { tokenFile: values['token-file'] } : {}),
         ...(values.cookie !== undefined ? { cookie: values.cookie } : {}),
@@ -265,6 +478,27 @@ export async function runHostSwitcherCli(argv: string[]): Promise<number> {
       const id = positionals[1]!;
       const text = readFileOrDie(file);
       const devices = parseHostSwitcherDevices(text);
+
+      if (targetProfileId !== undefined) {
+        const idx = devices.findIndex((d) => d.id === id);
+        if (idx < 0) throw new Error(`没有这个设备: ${id}`);
+        const dev = devices[idx];
+        if (!Array.isArray(dev.profiles) || dev.profiles.length === 0) {
+          throw new Error(`设备 ${id} 没有嵌套 profiles；如需删除整台设备请省略 --target-profile`);
+        }
+        const remaining = dev.profiles.filter((p) => p.id !== targetProfileId);
+        if (remaining.length === dev.profiles.length) throw new Error(`设备 ${id} 下没有这个 profile: ${targetProfileId}`);
+        if (remaining.length === 0) {
+          throw new Error(`不能删除设备 ${id} 的最后一个 profile；如需删除整台设备请执行 host remove ${id}`);
+        }
+        const nextDefault = dev.defaultProfile === targetProfileId ? remaining[0].id : dev.defaultProfile;
+        const updated: HostSwitcherDevice = { ...dev, defaultProfile: nextDefault, profiles: remaining };
+        const next = devices.map((d, i) => (i === idx ? updated : d));
+        writeFileSync(file, writeHostSwitcherDevices(text, next), 'utf8');
+        console.log(JSON.stringify({ ok: true, file, devices: next }, null, 2));
+        return 0;
+      }
+
       const next = devices.filter((d) => d.id !== id);
       if (next.length === devices.length) throw new Error(`没有这个设备: ${id}`);
       writeFileSync(file, writeHostSwitcherDevices(text, next), 'utf8');
@@ -277,8 +511,29 @@ export async function runHostSwitcherCli(argv: string[]): Promise<number> {
       const id = positionals[1]!;
       const text = readFileOrDie(file);
       const devices = parseHostSwitcherDevices(text);
-      if (!devices.some((d) => d.id === id)) throw new Error(`没有这个设备: ${id}`);
-      const next = devices.map((d) => (d.id === id ? { ...d, local: true } : (d.local ? { ...d, local: undefined } : d)));
+      const targetDevice = devices.find((d) => d.id === id);
+      if (!targetDevice) throw new Error(`没有这个设备: ${id}`);
+      if (targetProfileId !== undefined) {
+        if (!targetDevice.profiles?.some((p) => p.id === targetProfileId)) {
+          throw new Error(`设备 ${id} 下没有这个 profile: ${targetProfileId}`);
+        }
+      }
+      const next = devices.map((d) => {
+        const isTarget = d.id === id;
+        if (Array.isArray(d.profiles) && d.profiles.length > 0) {
+          const localProfileId = targetProfileId ?? d.defaultProfile ?? d.profiles[0].id;
+          const profiles = d.profiles.map((p) => ({
+            ...p,
+            local: isTarget && p.id === localProfileId ? true : undefined,
+          }));
+          return {
+            ...d,
+            local: isTarget ? true : undefined,
+            profiles,
+          };
+        }
+        return isTarget ? { ...d, local: true } : (d.local ? { ...d, local: undefined } : d);
+      });
       writeFileSync(file, writeHostSwitcherDevices(text, next), 'utf8');
       console.log(JSON.stringify({ ok: true, file, devices: next }, null, 2));
       return 0;
@@ -293,7 +548,12 @@ export async function runHostSwitcherCli(argv: string[]): Promise<number> {
       const text = readFileOrDie(file);
       const current = parseHostSwitcherDevices(text);
       const configuredHosts = new Set<string>();
-      for (const d of current) { try { configuredHosts.add(new URL(d.url).hostname); } catch { /* ignore */ } }
+      for (const d of current) {
+        if (d.url) { try { configuredHosts.add(new URL(d.url).hostname); } catch { /* ignore */ } }
+        for (const p of d.profiles ?? []) {
+          try { configuredHosts.add(new URL(p.url).hostname); } catch { /* ignore */ }
+        }
+      }
       const candidates = await discoverHostCandidates({
         sources: sources as 'tailnet' | 'nodes' | 'all', ports, configuredHosts,
       });
@@ -307,7 +567,12 @@ export async function runHostSwitcherCli(argv: string[]): Promise<number> {
       for (const c of take) {
         if (next.some((d) => d.id === c.id)) continue;
         if (!c.suggestedUrl) continue;
-        next.push(validateDevice({ id: c.id, label: c.label, url: c.suggestedUrl }));
+        next.push(validateDevice({
+          id: c.id,
+          label: c.label,
+          url: c.suggestedUrl,
+          ...(c.suggestedMode ? { mode: c.suggestedMode } : {}),
+        }));
         added.push(c.id);
       }
       if (added.length > 0) writeFileSync(file, writeHostSwitcherDevices(text, next), 'utf8');
@@ -369,17 +634,31 @@ export function normalizeImportDevices(value: unknown): HostSwitcherDevice[] {
       if (!isRecord(raw)) return raw;
       const url = typeof raw.suggestedUrl === 'string' ? raw.suggestedUrl
         : Array.isArray(raw.dshPorts) && raw.dshPorts.length > 0 ? `http://${String(raw.ipv4)}:${String(raw.dshPorts[0])}` : undefined;
-      return { id: raw.id, label: raw.label, ...(url ? { url } : {}) };
+      return {
+        id: raw.id,
+        label: raw.label,
+        ...(url ? { url } : {}),
+        ...(raw.suggestedMode === 'shell' ? { mode: 'shell' } : {}),
+      };
     }).filter((r) => isRecord(r) && typeof r.url === 'string');
   } else throw new Error('import 输入必须是设备数组、{devices:[...]} 或 discover 输出的 {candidates:[...]}');
   return rows.map((raw, i) => {
     if (!isRecord(raw)) throw new Error(`import 第 ${i} 条不是对象`);
-    const dev: HostSwitcherDevice = { id: String(raw.id ?? ''), url: String(raw.url ?? '') };
+    const dev: HostSwitcherDevice = { id: String(raw.id ?? '') };
+    if (typeof raw.url === 'string') dev.url = raw.url;
     if (typeof raw.label === 'string') dev.label = raw.label;
     if (raw.local === true) dev.local = true;
+    if (raw.mode === 'data' || raw.mode === 'shell') dev.mode = raw.mode;
+    if (typeof raw.defaultProfile === 'string') dev.defaultProfile = raw.defaultProfile;
     if (typeof raw.token === 'string') dev.token = raw.token;
     if (typeof raw.tokenFile === 'string') dev.tokenFile = raw.tokenFile;
     if (typeof raw.cookie === 'string') dev.cookie = raw.cookie;
+    if (Array.isArray(raw.profiles)) {
+      dev.profiles = raw.profiles.map((p, pi) => {
+        if (!isRecord(p)) throw new Error(`import 第 ${i} 条的 profiles[${pi}] 不是对象`);
+        return normalizeParsedProfile(p);
+      });
+    }
     return dev;
   });
 }
