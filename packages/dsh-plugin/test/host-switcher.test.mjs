@@ -766,3 +766,159 @@ test('apply upgrades non-control WebSockets to shell target and restores listene
 
   for (const d of disposers.reverse()) d();
 });
+
+test('shell switcher docks strictly inside sidebar footer on H5/collapsed DSH and only floats on non-DSH pages', () => {
+  const resolved = resolveHostSwitcherConfig({
+    devices: [
+      {
+        id: 'mac',
+        local: true,
+        defaultProfile: 'desk',
+        profiles: [
+          { id: 'desk', label: 'Desk', url: 'http://127.0.0.1:3472' },
+          { id: 'superagent', label: 'SuperAgent', mode: 'shell', url: 'http://127.0.0.1:3082' },
+        ],
+      },
+    ],
+  });
+  const target = resolved.targets.find((item) => item.targetKey === 'mac--superagent');
+  const injected = injectShellScripts('<html><head></head><body></body></html>', resolved, target);
+  const scripts = [...injected.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+  const scriptCode = scripts.find((s) => s.includes('__dm_shell_switcher__'));
+  assert.ok(scriptCode, 'injectShellScripts must include the shell switcher script');
+
+  function createFakeEnv({ hasFooter = false, collapsed = false, drawer = false, isDsh = false } = {}) {
+    function makeEl(tag, opts = {}) {
+      const el = {
+        tagName: tag.toUpperCase(),
+        id: opts.id || '',
+        className: opts.className || '',
+        attrs: { ...(opts.attrs || {}) },
+        style: {},
+        children: [],
+        parentNode: null,
+        textContent: '',
+        listeners: {},
+        setAttribute(k, v) { this.attrs[k] = String(v); },
+        getAttribute(k) { return this.attrs[k]; },
+        addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
+        appendChild(child) {
+          if (child.parentNode && child.parentNode !== this) {
+            child.parentNode.removeChild(child);
+          }
+          if (!this.children.includes(child)) this.children.push(child);
+          child.parentNode = this;
+          return child;
+        },
+        removeChild(child) {
+          const i = this.children.indexOf(child);
+          if (i !== -1) this.children.splice(i, 1);
+          if (child.parentNode === this) child.parentNode = null;
+          return child;
+        },
+        contains(node) {
+          let cur = node;
+          while (cur) { if (cur === this) return true; cur = cur.parentNode; }
+          return false;
+        },
+        closest(selector) {
+          let cur = this;
+          while (cur) {
+            if (selector === '[data-sidebar-collapsed]' && 'data-sidebar-collapsed' in cur.attrs) return cur;
+            cur = cur.parentNode;
+          }
+          return null;
+        },
+      };
+      return el;
+    }
+
+    const head = makeEl('head');
+    const body = makeEl('body');
+    const frame = makeEl('div', {
+      attrs: {
+        ...(collapsed ? { 'data-sidebar-collapsed': 'true' } : {}),
+        ...(drawer ? { 'data-sidebar-drawer': 'true' } : {}),
+      },
+    });
+    const footer = makeEl('div', { className: 'abc_footerActions' });
+    if (hasFooter) {
+      frame.appendChild(footer);
+      body.appendChild(frame);
+    }
+
+    let resizeListener = null;
+    const docListeners = {};
+    const document = {
+      head,
+      body,
+      createElement: (tag) => makeEl(tag),
+      createElementNS: (_ns, tag) => makeEl(tag),
+      getElementById(id) {
+        const walk = (n) => {
+          if (n.id === id) return n;
+          for (const c of n.children) { const hit = walk(c); if (hit) return hit; }
+          return null;
+        };
+        return walk(body);
+      },
+      querySelector(sel) {
+        if (sel === '[class*="_footerActions"]') return body.contains(footer) ? footer : null;
+        if (sel.includes('data-sidebar-drawer')) {
+          return (body.contains(frame) && ('data-sidebar-drawer' in frame.attrs || 'data-sidebar-collapsed' in frame.attrs))
+            ? frame
+            : null;
+        }
+        return null;
+      },
+      addEventListener(type, fn) { (docListeners[type] ||= []).push(fn); },
+    };
+
+    const windowObj = {
+      document,
+      location: { href: 'http://127.0.0.1:3080/', reload() {} },
+      addEventListener(type, fn) { if (type === 'resize') resizeListener = fn; },
+      ...(isDsh ? { __ModuleLoader__: {} } : {}),
+    };
+    const sandbox = {
+      window: windowObj,
+      document,
+      location: windowObj.location,
+      fetch: () => Promise.resolve({ ok: true }),
+      setTimeout,
+      clearTimeout,
+      MutationObserver: undefined,
+    };
+    vm.runInNewContext(scriptCode, sandbox);
+    return { body, frame, footer, document, triggerResize: () => resizeListener && resizeListener() };
+  }
+
+  // 1. H5 drawer closed (data-sidebar-drawer + data-sidebar-collapsed): must stay docked in footer, never floating.
+  const h5Closed = createFakeEnv({ hasFooter: true, collapsed: true, drawer: true, isDsh: true });
+  const h5Root = h5Closed.footer.children.find((el) => el.id === '__dm_shell_switcher__');
+  assert.ok(h5Root, 'switcher must stay inside _footerActions when H5 drawer is collapsed');
+  assert.equal(h5Root.className, 'dms-docked');
+  assert.equal(h5Closed.body.children.some((el) => el.id === '__dm_shell_switcher__'), false);
+
+  // 2. Desktop collapsed sidebar: must stay docked in footer (compact rail mode), never floating.
+  const desktopCollapsed = createFakeEnv({ hasFooter: true, collapsed: true, drawer: false, isDsh: true });
+  const dcRoot = desktopCollapsed.footer.children.find((el) => el.id === '__dm_shell_switcher__');
+  assert.ok(dcRoot, 'switcher must stay inside _footerActions when desktop sidebar is collapsed');
+  assert.equal(dcRoot.className, 'dms-docked');
+
+  // 3. Hydrating DSH page (window.__ModuleLoader__ present, footer mounts later): must NOT float before footer mounts.
+  const hydrating = createFakeEnv({ hasFooter: false, isDsh: true });
+  assert.equal(hydrating.body.children.some((el) => el.id === '__dm_shell_switcher__'), false);
+  hydrating.frame.appendChild(hydrating.footer);
+  hydrating.body.appendChild(hydrating.frame);
+  hydrating.triggerResize();
+  const hydratedRoot = hydrating.footer.children.find((el) => el.id === '__dm_shell_switcher__');
+  assert.ok(hydratedRoot, 'switcher must dock as soon as _footerActions mounts');
+  assert.equal(hydratedRoot.className, 'dms-docked');
+
+  // 4. Genuine non-DSH page (no footer, no DSH markers): falls back to dms-floating on document.body.
+  const nonDsh = createFakeEnv({ hasFooter: false, isDsh: false });
+  const floatRoot = nonDsh.body.children.find((el) => el.id === '__dm_shell_switcher__');
+  assert.ok(floatRoot, 'non-DSH target page must retain floating fallback');
+  assert.equal(floatRoot.className, 'dms-floating');
+});
