@@ -6,3 +6,5 @@ skills/*/dreammate-node-workspace/
 .local/tool-search/
 scripts/local-embeddings/__pycache__/
 packages/artifact-index/python/__pycache__/
+.1agents/
+.dsh-created-plugins/
