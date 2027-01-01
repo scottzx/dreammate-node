@@ -16,6 +16,7 @@ import { request as httpsRequest } from 'node:https';
 import { gunzip as gunzipCb, brotliDecompress as brotliDecompressCb, inflate as inflateCb } from 'node:zlib';
 import { promisify } from 'node:util';
 import { loadWsModule } from '../yima-shared-loopback.mjs';
+import { createSessionLockResolver, isValidSessionId } from './session-lock-owner.js';
 
 const gunzipAsync = promisify(gunzipCb);
 const brotliDecompressAsync = promisify(brotliDecompressCb);
@@ -26,6 +27,8 @@ export const inject = ['connection', 'connection.authentication', 'webServer'];
 
 export const CONTROL_PATH = '/__dreammate/hosts';
 export const PROXY_PREFIX = '/__dreammate/proxy';
+export const EMBED_PREFIX = '/__dreammate/embed';
+export const SESSION_OWNER_PREFIX = '/__dreammate/sessions';
 export const SWITCHER_PREFIX = '/__dreammate/';
 export const DEFAULT_COOKIE_NAME = 'dsh_dreammate_host';
 export const DEFAULT_PROFILE_ID = 'default';
@@ -334,10 +337,21 @@ function publicBootstrap(config) {
     cookieName: config.cookieName,
     controlPath: CONTROL_PATH,
     proxyPrefix: PROXY_PREFIX,
+    embedPrefix: EMBED_PREFIX,
+    sessionOwnerPrefix: SESSION_OWNER_PREFIX,
     localTargetKey: local?.targetKey,
     localDeviceId: local?.deviceId,
     devices,
   };
+}
+
+/** Build the same-origin stateless embed URL for any configured device/profile target. */
+export function buildEmbedUrl(targetKey, sessionId = '') {
+  const base = `${EMBED_PREFIX}/${encodeURIComponent(String(targetKey))}/`;
+  if (sessionId && isValidSessionId(sessionId)) {
+    return `${base}?__dm_session=${encodeURIComponent(sessionId)}`;
+  }
+  return base;
 }
 
 /** Remove the proxy mount and return the upstream path, including its query. */
@@ -398,8 +412,23 @@ export function buildBootScript(config) {
     activeProfileId:activeProfile,
     localTargetKey:cfg.localTargetKey,
     localDeviceId:cfg.localDeviceId,
+    controlPath:cfg.controlPath,
+    proxyPrefix:cfg.proxyPrefix,
+    embedPrefix:cfg.embedPrefix,
+    sessionOwnerPrefix:cfg.sessionOwnerPrefix,
     mode:target?target.mode:'data',
-    devices:cfg.devices
+    devices:cfg.devices,
+    buildEmbedUrl:function(tk,sid){
+      var base=cfg.embedPrefix+'/'+encodeURIComponent(String(tk||''))+'/';
+      return sid?(base+'?__dm_session='+encodeURIComponent(String(sid))):base;
+    },
+    resolveSessionOwner:function(sid,opts){
+      if(!sid) return Promise.resolve({ok:false,owned:false});
+      var q=(opts&&opts.fresh)?'?fresh=1':'';
+      return fetch(cfg.sessionOwnerPrefix+'/'+encodeURIComponent(String(sid))+'/owner'+q,{credentials:'same-origin'})
+        .then(function(r){return r.ok?r.json():{ok:false,owned:false};})
+        .catch(function(){return {ok:false,owned:false};});
+    }
   };
   if(!target||target.local||target.mode==='shell') return;
   var prefix=cfg.proxyPrefix+'/'+encodeURIComponent(active);
@@ -462,8 +491,23 @@ export function buildShellBootScript(config, target) {
     activeProfileId:cfg.activeProfileId,
     localTargetKey:cfg.localTargetKey,
     localDeviceId:cfg.localDeviceId,
+    controlPath:cfg.controlPath,
+    proxyPrefix:cfg.proxyPrefix,
+    embedPrefix:cfg.embedPrefix,
+    sessionOwnerPrefix:cfg.sessionOwnerPrefix,
     mode:'shell',
-    devices:cfg.devices
+    devices:cfg.devices,
+    buildEmbedUrl:function(tk,sid){
+      var base=cfg.embedPrefix+'/'+encodeURIComponent(String(tk||''))+'/';
+      return sid?(base+'?__dm_session='+encodeURIComponent(String(sid))):base;
+    },
+    resolveSessionOwner:function(sid,opts){
+      if(!sid) return Promise.resolve({ok:false,owned:false});
+      var q=(opts&&opts.fresh)?'?fresh=1':'';
+      return fetch(cfg.sessionOwnerPrefix+'/'+encodeURIComponent(String(sid))+'/owner'+q,{credentials:'same-origin'})
+        .then(function(r){return r.ok?r.json():{ok:false,owned:false};})
+        .catch(function(){return {ok:false,owned:false};});
+    }
   };
   var muxPrefix=cfg.proxyPrefix+'/'+encodeURIComponent(cfg.activeTargetKey);
   function rewriteMux(raw){
@@ -744,10 +788,407 @@ export function buildShellSwitcherScript(config, target) {
       obs.observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['data-sidebar-collapsed','data-sidebar-drawer']});
     }
     window.addEventListener('resize',syncMount);
+
+    // Mount lightweight right-pane embedded session host for shell mode so users
+    // on 'superagent' (or any shell profile without the DreamMate client bundle)
+    // can still seamlessly embed sessions owned by 'desk' or remote devices
+    // without switching away from the current sidebar.
+    (function initShellEmbedHost(){
+      var hs=window.__DSH_HOST_SWITCHER__;
+      if(!hs||typeof hs.openEmbeddedSession==='function') return;
+      var styleEl=document.createElement('style');
+      styleEl.textContent=[
+        '#__dm_embed_host__{position:fixed;top:0;right:0;bottom:0;left:0;z-index:2147482000;display:none;flex-direction:column;background:var(--dsw-alias-bg-base,#fff);}',
+        '#__dm_embed_host__.dm-open{display:flex;}',
+        '.dm-eb-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;height:36px;padding:0 12px;flex:none;border-bottom:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,0.22));background:var(--dsw-alias-bg-layer-1,rgba(248,250,252,0.96));font-size:12px;color:var(--dsw-alias-label-secondary,#4b5563);}',
+        '.dm-eb-info{display:flex;align-items:center;gap:6px;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;}',
+        '.dm-eb-dot{width:7px;height:7px;border-radius:999px;flex:none;background:var(--dsw-alias-state-business-primary,#3b82f6);}',
+        '.dm-eb-target{font-weight:600;color:var(--dsw-alias-label-primary,#111827);}',
+        '.dm-eb-actions{display:flex;align-items:center;gap:6px;flex:none;}',
+        '.dm-eb-btn{height:24px;padding:0 8px;border-radius:6px;border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,0.28));background:transparent;color:var(--dsw-alias-label-primary,#111827);font:inherit;font-size:11px;cursor:pointer;}',
+        '.dm-eb-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,0.12));}',
+        '.dm-eb-frame{flex:1 1 auto;width:100%;height:100%;border:0;background:transparent;}',
+      ].join('');
+      document.head.appendChild(styleEl);
+
+      var host=document.createElement('div');
+      host.id='__dm_embed_host__';
+      var bar=document.createElement('div');
+      bar.className='dm-eb-bar';
+      var info=document.createElement('div');
+      info.className='dm-eb-info';
+      var dot=document.createElement('span');
+      dot.className='dm-eb-dot';
+      var labelEl=document.createElement('span');
+      info.appendChild(dot);
+      info.appendChild(labelEl);
+      var actions=document.createElement('div');
+      actions.className='dm-eb-actions';
+      var switchBtn=document.createElement('button');
+      switchBtn.type='button';
+      switchBtn.className='dm-eb-btn';
+      switchBtn.textContent='\\u5207\\u5230\\u8be5\\u73af\\u5883';
+      var closeBtn=document.createElement('button');
+      closeBtn.type='button';
+      closeBtn.className='dm-eb-btn';
+      closeBtn.textContent='\\u5173\\u95ed';
+      actions.appendChild(switchBtn);
+      actions.appendChild(closeBtn);
+      bar.appendChild(info);
+      bar.appendChild(actions);
+
+      var iframe=document.createElement('iframe');
+      iframe.className='dm-eb-frame';
+      iframe.setAttribute('title','Embedded DreamMate Session');
+      host.appendChild(bar);
+      host.appendChild(iframe);
+      document.body.appendChild(host);
+
+      var current=null;
+      var takeoverCooldown={};
+
+      function findTargetMeta(targetKey){
+        var found=null;
+        (state.devices||[]).forEach(function(d){
+          (d.profiles||[]).forEach(function(p){
+            if(p.targetKey===targetKey) found={deviceLabel:d.label||d.id,profileLabel:p.label||p.id,targetKey:p.targetKey};
+          });
+        });
+        return found||{deviceLabel:'',profileLabel:targetKey,targetKey:targetKey};
+      }
+
+      function syncBounds(){
+        if(!current) return;
+        var sidebar=document.querySelector('[data-slot="sidebar"],aside[class*="sidebar" i],[class*="_sidebar_"]');
+        var left=0;
+        if(sidebar){
+          var rect=sidebar.getBoundingClientRect();
+          if(rect.width>0&&rect.left<=2&&rect.width<window.innerWidth*0.6){
+            left=Math.round(rect.right);
+          }
+        }
+        host.style.left=left+'px';
+      }
+
+      function closeEmbedded(){
+        current=null;
+        host.classList.remove('dm-open');
+        iframe.removeAttribute('src');
+      }
+
+      function openEmbedded(opts){
+        if(!opts||!opts.targetKey) return false;
+        var tk=String(opts.targetKey);
+        var sid=opts.sessionId?String(opts.sessionId):'';
+        var meta=findTargetMeta(tk);
+        var devLabel=opts.deviceLabel||meta.deviceLabel;
+        var profLabel=opts.profileLabel||meta.profileLabel;
+        var titleText=(devLabel&&profLabel&&devLabel!==profLabel)?(devLabel+' \\u00b7 '+profLabel):(profLabel||devLabel||tk);
+        labelEl.textContent='\\u6b63\\u5728\\u901a\\u8fc7 '+titleText+' \\u64cd\\u4f5c\\u6b64\\u4f1a\\u8bdd';
+        var sameTarget=current&&current.targetKey===tk&&iframe.getAttribute('src');
+        current={targetKey:tk,sessionId:sid,deviceLabel:devLabel,profileLabel:profLabel};
+        host.classList.add('dm-open');
+        syncBounds();
+        if(sameTarget&&sid&&iframe.contentWindow){
+          try{iframe.contentWindow.postMessage({type:'dreammate:embed-open-session',sessionId:sid},location.origin);}catch(e){}
+          return true;
+        }
+        var url=hs.buildEmbedUrl(tk,sid);
+        iframe.setAttribute('src',url);
+        return true;
+      }
+
+      switchBtn.addEventListener('click',function(){
+        if(current&&current.targetKey) activate(current.targetKey);
+      });
+      closeBtn.addEventListener('click',closeEmbedded);
+      window.addEventListener('resize',syncBounds);
+      document.addEventListener('click',function(e){
+        if(!current) return;
+        var sidebar=e.target&&e.target.closest&&e.target.closest('[data-slot="sidebar"],aside[class*="sidebar" i],[class*="_sidebar_"]');
+        if(sidebar&&!host.contains(e.target)){
+          // User clicked in the outer sidebar to pick another session; release embed overlay
+          // so native navigation proceeds (if the newly clicked session is also locked, takeover will re-open).
+          setTimeout(function(){
+            if(current&&Date.now()-(takeoverCooldown[current.sessionId]||0)>400) closeEmbedded();
+          },60);
+        }
+      },true);
+
+      hs.openEmbeddedSession=openEmbedded;
+      hs.closeEmbeddedSession=closeEmbedded;
+      hs.getEmbeddedSession=function(){return current?Object.assign({},current):null;};
+      hs.tryTakeOverLockedSession=function(sessionId,opts){
+        if(!sessionId) return Promise.resolve({handled:false});
+        var nowMs=Date.now();
+        if(current&&current.sessionId===sessionId) return Promise.resolve({handled:true,targetKey:current.targetKey});
+        if(takeoverCooldown[sessionId]&&nowMs-takeoverCooldown[sessionId]<2000){
+          return Promise.resolve({handled:false,debounced:true});
+        }
+        takeoverCooldown[sessionId]=nowMs;
+        return hs.resolveSessionOwner(sessionId,opts).then(function(owner){
+          if(owner&&owner.ok&&owner.owned&&!owner.self&&!owner.external&&owner.targetKey){
+            openEmbedded({
+              targetKey:owner.targetKey,
+              sessionId:sessionId,
+              deviceLabel:owner.deviceLabel,
+              profileLabel:owner.label||owner.profileId,
+            });
+            return {handled:true,targetKey:owner.targetKey,owner:owner};
+          }
+          return {handled:false,owner:owner};
+        });
+      };
+
+      // Deep-link support: ?dmTarget=<targetKey>&dmSession=<sessionId>
+      try{
+        var params=new URLSearchParams(location.search);
+        var dlTarget=params.get('dmTarget');
+        var dlSession=params.get('dmSession')||'';
+        if(dlTarget) openEmbedded({targetKey:dlTarget,sessionId:dlSession});
+      }catch(e){}
+
+      // Passive lock/resume-error observer for native (non-ACP) DSH sessions in shell mode.
+      var lockRe=/(?:session\s+"([A-Za-z0-9][A-Za-z0-9._-]{0,127})"\s+is already owned by an active write handle|resume failed for session\s+"([A-Za-z0-9][A-Za-z0-9._-]{0,127})")/i;
+      var lastMatchedErrSession='';
+      if(typeof MutationObserver==='function'){
+        var scanTimer=null;
+        var scanLock=function(){
+          scanTimer=null;
+          if(current) return;
+          var txt=(document.body&&document.body.innerText)||'';
+          var m=lockRe.exec(txt);
+          var sid=m?(m[1]||m[2]):'';
+          if(!sid){lastMatchedErrSession='';return;}
+          if(sid===lastMatchedErrSession) return;
+          lastMatchedErrSession=sid;
+          hs.tryTakeOverLockedSession(sid);
+        };
+        var lockObs=new MutationObserver(function(){
+          if(!scanTimer) scanTimer=setTimeout(scanLock,180);
+        });
+        lockObs.observe(document.body,{childList:true,subtree:true,characterData:true});
+      }
+    })();
   }
   if(document.body) mount();
   else document.addEventListener('DOMContentLoaded',mount);
 })();</script>`;
+}
+
+/**
+ * Rewrite root-absolute (`src="/..."`) AND relative (`src="./assets/..."`,
+ * `href="plugins/??..."`) HTML asset attributes inside an embedded target
+ * document so scripts, stylesheets, plugin bundles, and icons load through
+ * `/__dreammate/proxy/<targetKey>/...` without touching cookies.
+ */
+export function rewriteEmbedHtmlAssets(html, targetKey) {
+  if (typeof html !== 'string') return html;
+  const prefix = `${PROXY_PREFIX}/${encodeURIComponent(targetKey)}`;
+  return html.replace(
+    /(\b(?:src|href|action)\s*=\s*)(["'])([^"']+)\2/gi,
+    (full, attr, quote, rawUrl) => {
+      if (
+        !rawUrl
+        || rawUrl.startsWith('//')
+        || rawUrl.startsWith('#')
+        || rawUrl.startsWith('/__dreammate/')
+        || /^[a-z][a-z0-9+.-]*:/i.test(rawUrl)
+      ) {
+        return full;
+      }
+      if (rawUrl.startsWith('/')) {
+        return `${attr}${quote}${prefix}${rawUrl}${quote}`;
+      }
+      const normalized = rawUrl.replace(/^(?:\.\/)+/, '');
+      return `${attr}${quote}${prefix}/${normalized}${quote}`;
+    },
+  );
+}
+
+/**
+ * Build the parse-time script injected into `/__dreammate/embed/<targetKey>/...`
+ * documents. It routes all same-origin HTTP/WS/EventSource/dynamic-script
+ * traffic through `/__dreammate/proxy/<targetKey>/...` without modifying
+ * `dsh_dreammate_host`, hides the target's own left sidebar & switcher chrome,
+ * and opens the requested `__dm_session` (plus live `postMessage` switches).
+ */
+export function buildEmbedBootScript(config, target) {
+  const bootstrap = publicBootstrap(config);
+  const state = {
+    proxyPrefix: bootstrap.proxyPrefix,
+    embedPrefix: bootstrap.embedPrefix,
+    targetKey: target.targetKey,
+    deviceId: target.deviceId,
+    profileId: target.id,
+    deviceLabel: target.deviceLabel,
+    label: target.label,
+    mode: target.mode,
+  };
+  const serialized = JSON.stringify(state).replace(/</g, '\\u003c');
+  return `<style id="__dm_embed_style__">
+[data-slot="sidebar"],
+[data-sidebar-drawer],
+[data-sidebar-opener],
+[data-side="sidebar"],
+#__dm_shell_switcher__,
+.dm-hs { display: none !important; }
+div:has(> [data-slot="sidebar"]) {
+  width: 0 !important;
+  min-width: 0 !important;
+  max-width: 0 !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  border: 0 !important;
+  overflow: hidden !important;
+  pointer-events: none !important;
+}
+div:has(> div > [data-slot="sidebar"])[data-rightbar-collapsed="true"] {
+  grid-template-columns: 0px minmax(0px, 1fr) 0px !important;
+}
+div:has(> div > [data-slot="sidebar"]):not([data-rightbar-collapsed="true"]) {
+  grid-template-columns: 0px minmax(0px, 1fr) minmax(320px, 42%) !important;
+}
+</style>
+<script>(function(){
+  var cfg=${serialized};
+  var prefix=cfg.proxyPrefix+'/'+encodeURIComponent(cfg.targetKey);
+  var initialSession='';
+  try{initialSession=new URLSearchParams(location.search).get('__dm_session')||'';}catch(e){}
+  window.__DSH_EMBED_MODE__={
+    targetKey:cfg.targetKey,
+    deviceId:cfg.deviceId,
+    profileId:cfg.profileId,
+    deviceLabel:cfg.deviceLabel,
+    label:cfg.label,
+    mode:cfg.mode,
+    sessionId:initialSession
+  };
+  window.__DSH_EMBED_PENDING_SESSION__=initialSession;
+
+  function rewriteUrl(raw,isMuxWs){
+    if(typeof raw!=='string'&&!(raw instanceof URL)) return raw;
+    try{
+      var u=new URL(String(raw),location.href);
+      var isWeb=u.protocol==='http:'||u.protocol==='https:';
+      var isWs=u.protocol==='ws:'||u.protocol==='wss:';
+      if(!isWeb&&!isWs) return raw;
+      if(u.host!==location.host) return raw;
+      var embedMount=cfg.embedPrefix+'/'+encodeURIComponent(cfg.targetKey);
+      if(u.pathname.indexOf(embedMount+'/')===0){
+        u.pathname=prefix+u.pathname.slice(embedMount.length);
+      }else if(u.pathname===embedMount){
+        u.pathname=prefix+'/';
+      }else if(u.pathname.indexOf('/__dreammate/')===0){
+        return raw;
+      }else{
+        u.pathname=prefix+(u.pathname.charAt(0)==='/'?u.pathname:('/'+u.pathname));
+      }
+      if(isMuxWs&&u.pathname.slice(-15)==='/api/remote.mux'){
+        u.searchParams.set('__dm_embed','1');
+      }
+      return u.href;
+    }catch(e){return raw;}
+  }
+
+  var originalFetch=window.fetch;
+  if(originalFetch){
+    window.fetch=function(input,init){
+      if(typeof input==='string'||input instanceof URL) return originalFetch.call(window,rewriteUrl(input,false),init);
+      if(input instanceof Request){
+        var next=rewriteUrl(input.url,false);
+        return originalFetch.call(window,next===input.url?input:new Request(next,input),init);
+      }
+      return originalFetch.call(window,input,init);
+    };
+  }
+  var OriginalWebSocket=window.WebSocket;
+  if(OriginalWebSocket){
+    window.WebSocket=function(url,protocols){return new OriginalWebSocket(rewriteUrl(url,true),protocols);};
+    window.WebSocket.prototype=OriginalWebSocket.prototype;
+    Object.setPrototypeOf(window.WebSocket,OriginalWebSocket);
+  }
+  var OriginalEventSource=window.EventSource;
+  if(OriginalEventSource){
+    window.EventSource=function(url,options){return new OriginalEventSource(rewriteUrl(url,false),options);};
+    window.EventSource.prototype=OriginalEventSource.prototype;
+    Object.setPrototypeOf(window.EventSource,OriginalEventSource);
+  }
+  window.__DSH_TRANSPORT__=window.__DSH_TRANSPORT__||{};
+  var originalCreateWebSocket=window.__DSH_TRANSPORT__.createWebSocket;
+  if(OriginalWebSocket){
+    window.__DSH_TRANSPORT__.createWebSocket=function(url){
+      var next=rewriteUrl(url,true);
+      return originalCreateWebSocket?originalCreateWebSocket(next):new OriginalWebSocket(next);
+    };
+  }
+  window.__DSH_TRANSPORT__.ownsHost=true;
+
+  // Rewrite dynamically inserted <script src="/..."> and <link href="/..."> so lazy plugin bundles hit the embedded target.
+  try{
+    var scriptDesc=Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype,'src');
+    if(scriptDesc&&scriptDesc.set){
+      Object.defineProperty(HTMLScriptElement.prototype,'src',{
+        configurable:true,enumerable:true,get:scriptDesc.get,
+        set:function(v){scriptDesc.set.call(this,typeof v==='string'?rewriteUrl(v,false):v);}
+      });
+    }
+    var linkDesc=Object.getOwnPropertyDescriptor(HTMLLinkElement.prototype,'href');
+    if(linkDesc&&linkDesc.set){
+      Object.defineProperty(HTMLLinkElement.prototype,'href',{
+        configurable:true,enumerable:true,get:linkDesc.get,
+        set:function(v){linkDesc.set.call(this,typeof v==='string'?rewriteUrl(v,false):v);}
+      });
+    }
+    var imgDesc=Object.getOwnPropertyDescriptor(HTMLImageElement.prototype,'src');
+    if(imgDesc&&imgDesc.set){
+      Object.defineProperty(HTMLImageElement.prototype,'src',{
+        configurable:true,enumerable:true,get:imgDesc.get,
+        set:function(v){imgDesc.set.call(this,typeof v==='string'?rewriteUrl(v,false):v);}
+      });
+    }
+    var origSetAttr=Element.prototype.setAttribute;
+    if(origSetAttr){
+      Element.prototype.setAttribute=function(name,value){
+        if(typeof name==='string'&&typeof value==='string'){
+          var lower=name.toLowerCase();
+          var tag=this.tagName;
+          if((lower==='src'&&(tag==='IMG'||tag==='SCRIPT'||tag==='SOURCE'||tag==='AUDIO'||tag==='VIDEO'))
+            ||(lower==='href'&&tag==='LINK')){
+            return origSetAttr.call(this,name,rewriteUrl(value,false));
+          }
+        }
+        return origSetAttr.call(this,name,value);
+      };
+    }
+  }catch(e){}
+
+  function deliverSession(sid){
+    if(!sid) return;
+    window.__DSH_EMBED_MODE__.sessionId=sid;
+    window.__DSH_EMBED_PENDING_SESSION__=sid;
+    if(typeof window.__DSH_EMBED_OPEN_SESSION__==='function'){
+      try{window.__DSH_EMBED_OPEN_SESSION__(sid);}catch(e){}
+    }
+  }
+
+  window.addEventListener('message',function(event){
+    if(event.origin!==location.origin) return;
+    var data=event.data;
+    if(data&&data.type==='dreammate:embed-open-session'&&typeof data.sessionId==='string'&&data.sessionId){
+      deliverSession(data.sessionId);
+    }
+  });
+
+  if(window.parent&&window.parent!==window){
+    try{window.parent.postMessage({type:'dreammate:embed-ready',targetKey:cfg.targetKey,sessionId:initialSession},location.origin);}catch(e){}
+  }
+})();</script>`;
+}
+
+export function injectEmbedScripts(html, config, target) {
+  const rewritten = rewriteEmbedHtmlAssets(html, target.targetKey);
+  return injectIntoHead(rewritten, buildEmbedBootScript(config, target));
 }
 
 export function injectBootScript(html, config) {
@@ -824,6 +1265,39 @@ function rewriteRedirectLocation(location, targetOrigin) {
 
 const MAX_SHELL_HTML_BYTES = 10 * 1024 * 1024;
 
+function stripCookieFromHeader(header = '', name = '') {
+  if (!header || !name) return header;
+  return String(header)
+    .split(';')
+    .map((part) => part.trim())
+    .filter((part) => {
+      if (!part) return false;
+      const at = part.indexOf('=');
+      if (at <= 0) return true;
+      return part.slice(0, at).trim() !== name;
+    })
+    .join('; ');
+}
+
+function usesIncomingBrowserCookie(target) {
+  return Boolean(target?.local && !target.cookie && !target.token && !target.tokenFile);
+}
+
+function upstreamOriginHeaders(request, url, reuseIncomingHost) {
+  if (reuseIncomingHost && typeof request.headers?.host === 'string' && request.headers.host.trim()) {
+    const host = request.headers.host.trim();
+    const rawProto = request.headers?.['x-forwarded-proto'];
+    const proto = (typeof rawProto === 'string' && /^https?$/i.test(rawProto.trim()))
+      ? `${rawProto.trim().toLowerCase()}:`
+      : url.protocol;
+    const origin = (typeof request.headers?.origin === 'string' && request.headers.origin.trim())
+      ? request.headers.origin.trim()
+      : `${proto}//${host}`;
+    return { host, origin };
+  }
+  return { host: url.host, origin: url.origin };
+}
+
 /** Create the testable proxy core used by the DSH row. */
 export function createHostSwitcher(config, {
   readTokenFile = (path) => readFile(path, 'utf8'),
@@ -836,12 +1310,24 @@ export function createHostSwitcher(config, {
     return target.targetKey ?? target.id;
   }
 
-  async function authorize(target, force = false) {
+  async function authorize(target, options = {}) {
+    const force = typeof options === 'boolean' ? options : options?.force === true;
+    const incomingCookie = typeof options === 'object' && options ? options.incomingCookie : undefined;
     if (target.cookie) return target.cookie;
     const key = cacheKeyOf(target);
     if (!force && cookieCache.has(key)) return cookieCache.get(key);
     const token = target.token ?? (target.tokenFile ? (await readTokenFile(target.tokenFile)).trim() : undefined);
-    if (!token) throw new Error(`target ${key} has no upstream credential`);
+    if (!token) {
+      // Local target (e.g. `mac--desk` embedded from `mac--superagent`) shares the
+      // browser's already-admitted local session cookie when no dedicated token is configured.
+      // Strip the switcher preference cookie so the local target never loops back into
+      // whatever remote shell profile the outer browser window currently has selected.
+      if (target.local && incomingCookie) {
+        const stripped = stripCookieFromHeader(incomingCookie, config.cookieName);
+        if (stripped) return stripped;
+      }
+      throw new Error(`target ${key} has no upstream credential`);
+    }
     const connect = new URL('/connect', target.url);
     connect.searchParams.set('token', token);
     connect.searchParams.set('interactions', 'answer');
@@ -866,15 +1352,16 @@ export function createHostSwitcher(config, {
     return url;
   }
 
-  function buildUpstreamHeaders(request, target, cookie, { forceIdentity = false } = {}) {
+  function buildUpstreamHeaders(request, url, cookie, { forceIdentity = false, reuseIncomingHost = false } = {}) {
     const headers = {};
     for (const [key, value] of Object.entries(request.headers)) {
       if (value === undefined || HOP_BY_HOP.has(key.toLowerCase())) continue;
       headers[key] = value;
     }
-    headers.host = target.host;
-    headers.origin = target.origin;
-    headers.referer = `${target.origin}/`;
+    const { host, origin } = upstreamOriginHeaders(request, url, reuseIncomingHost);
+    headers.host = host;
+    headers.origin = origin;
+    headers.referer = `${origin}/`;
     headers.cookie = cookie;
     if (forceIdentity) headers['accept-encoding'] = 'identity';
     return headers;
@@ -883,10 +1370,12 @@ export function createHostSwitcher(config, {
   function proxyHttp(request, response, target, path, attempt = 0, options = {}) {
     const url = targetUrl(target, path);
     const targetKey = cacheKeyOf(target);
-    const injectShell = options.injectShell === true && target.mode === 'shell' && request.method === 'GET';
-    const forceIdentity = injectShell && wantsHtml(request);
-    void authorize(target).then((cookie) => {
-      const headers = buildUpstreamHeaders(request, url, cookie, { forceIdentity });
+    const reuseIncomingHost = usesIncomingBrowserCookie(target);
+    const injectEmbed = options.injectEmbed === true && request.method === 'GET';
+    const injectShell = !injectEmbed && options.injectShell === true && target.mode === 'shell' && request.method === 'GET';
+    const forceIdentity = (injectShell || injectEmbed) && wantsHtml(request);
+    void authorize(target, { incomingCookie: request.headers?.cookie }).then((cookie) => {
+      const headers = buildUpstreamHeaders(request, url, cookie, { forceIdentity, reuseIncomingHost });
       const upstream = requestModule(url)(url, {
         method: request.method,
         headers,
@@ -906,7 +1395,7 @@ export function createHostSwitcher(config, {
         }
         const statusCode = upstreamResponse.statusCode ?? 502;
         const contentType = String(responseHeaders['content-type'] ?? '').toLowerCase();
-        const shouldInjectHtml = injectShell
+        const shouldInjectHtml = (injectShell || injectEmbed)
           && statusCode !== 204
           && statusCode !== 304
           && contentType.includes('text/html');
@@ -937,7 +1426,9 @@ export function createHostSwitcher(config, {
             try {
               const raw = Buffer.concat(chunks);
               const plain = await decodeBuffer(raw, responseHeaders['content-encoding']);
-              const injected = injectShellScripts(plain.toString('utf8'), config, target);
+              const injected = injectEmbed
+                ? injectEmbedScripts(plain.toString('utf8'), config, target)
+                : injectShellScripts(plain.toString('utf8'), config, target);
               const body = Buffer.from(injected, 'utf8');
               delete responseHeaders['content-encoding'];
               delete responseHeaders['transfer-encoding'];
@@ -978,14 +1469,19 @@ export function createHostSwitcher(config, {
     proxyHttp(request, response, target, path, 0, { injectShell: true });
   }
 
+  function proxyEmbedHttp(request, response, target, path = '/') {
+    proxyHttp(request, response, target, path, 0, { injectEmbed: true });
+  }
+
   function proxyUpgradeRaw(request, socket, head, target, url, cookie) {
     const headers = {};
     for (const [key, value] of Object.entries(request.headers)) {
       if (value === undefined || ['host', 'origin', 'referer', 'cookie', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto'].includes(key.toLowerCase())) continue;
       headers[key] = value;
     }
-    headers.host = url.host;
-    headers.origin = url.origin;
+    const { host, origin } = upstreamOriginHeaders(request, url, usesIncomingBrowserCookie(target));
+    headers.host = host;
+    headers.origin = origin;
     headers.cookie = cookie;
     const upstream = requestModule(url)(url, { method: 'GET', headers }, (upstreamResponse) => {
       socket.write(`HTTP/1.1 ${upstreamResponse.statusCode ?? 502} ${upstreamResponse.statusMessage ?? ''}\r\n`);
@@ -1056,9 +1552,10 @@ export function createHostSwitcher(config, {
       downstream = ws;
       const wsUrl = new URL(url);
       wsUrl.protocol = wsUrl.protocol === 'https:' ? 'wss:' : 'ws:';
+      const { host, origin } = upstreamOriginHeaders(request, url, usesIncomingBrowserCookie(target));
       upstream = new WebSocket(wsUrl, {
         perMessageDeflate: false,
-        headers: { host: url.host, origin: url.origin, cookie },
+        headers: { host, origin, cookie },
       });
       upstream.on('open', () => {
         while (pending.length) {
@@ -1092,14 +1589,15 @@ export function createHostSwitcher(config, {
   }
 
   function proxyUpgrade(request, socket, head, target, path) {
+    const incomingUrl = new URL(request.url ?? path, 'http://dreammate-switcher.invalid');
+    const isEmbedMux = incomingUrl.searchParams.get('__dm_embed') === '1';
     const url = targetUrl(target, path);
-    void authorize(target).then(async (cookie) => {
+    void authorize(target, { incomingCookie: request.headers?.cookie }).then(async (cookie) => {
       // In `data` mode the mux goes through the JSON proxy to keep
       // SHELL_OWNED_STREAMS isolated from remote plugin graphs. In `shell` mode
-      // the target owns the entire UI & plugin graph, so pluginEvents/follow
-      // passes straight through via raw upgrade (while yima-shared-loopback
-      // continues to slim session/follow and session/observeEvent frames).
-      if (path === '/api/remote.mux' && target.mode !== 'shell') {
+      // or embedded iframe mode (`__dm_embed=1`), the target owns its own UI &
+      // plugin graph, so pluginEvents/follow passes straight through.
+      if (path === '/api/remote.mux' && target.mode !== 'shell' && !isEmbedMux) {
         try {
           if (await proxyUpgradeMux(request, socket, head, target, url, cookie)) return;
         } catch {
@@ -1110,7 +1608,7 @@ export function createHostSwitcher(config, {
     }).catch(() => socket.destroy());
   }
 
-  return { authorize, proxyHttp, proxyShellHttp, proxyUpgrade, cookieCache };
+  return { authorize, proxyHttp, proxyShellHttp, proxyEmbedHttp, proxyUpgrade, cookieCache };
 }
 
 function admissionRejection(admission) {
@@ -1180,9 +1678,10 @@ function installShellInterceptors(server, ctx, config, switcher) {
 }
 
 /** DSH Host row: control API, authenticated reverse proxy, and boot injection. */
-export async function apply(ctx, rawConfig = {}) {
+export async function apply(ctx, rawConfig = {}, options = {}) {
   const config = resolveHostSwitcherConfig(rawConfig);
   const switcher = createHostSwitcher(config);
+  const lockResolver = options.sessionLockResolver ?? createSessionLockResolver();
 
   function requireAdmission(request, response) {
     const admission = ctx.connection.admit(request);
@@ -1261,6 +1760,65 @@ export async function apply(ctx, rawConfig = {}) {
     const def = device.profiles.find((p) => p.id === device.defaultProfile) ?? device.profiles[0];
     if (def && !registeredActivateKeys.has(device.id)) registerActivate(device.id, def);
   }
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'prefix',
+    path: SESSION_OWNER_PREFIX,
+    handler(request, response) {
+      if (!requireAdmission(request, response)) return;
+      if (request.method !== 'GET' && request.method !== 'HEAD') {
+        sendJson(response, 405, { error: 'method not allowed' });
+        return;
+      }
+      const parsed = new URL(request.url ?? '/', 'http://invalid');
+      const match = /^\/__dreammate\/sessions\/([^/]+)\/owner$/.exec(parsed.pathname);
+      if (!match) {
+        sendJson(response, 404, { error: 'not found' });
+        return;
+      }
+      let sessionId;
+      try { sessionId = decodeURIComponent(match[1]); } catch { sessionId = ''; }
+      if (!isValidSessionId(sessionId)) {
+        sendJson(response, 400, { ok: false, error: 'invalid sessionId' });
+        return;
+      }
+      const fresh = parsed.searchParams.get('fresh') === '1';
+      const current = activeTarget(request, config);
+      void lockResolver.resolveOwner(sessionId, config, { activeTarget: current, fresh }).then((result) => {
+        if (!result.ok) {
+          sendJson(response, 400, result);
+          return;
+        }
+        const body = result.owned && !result.self && !result.external && result.targetKey
+          ? { ...result, embedUrl: buildEmbedUrl(result.targetKey, sessionId) }
+          : result;
+        sendJson(response, 200, body);
+      }).catch((error) => {
+        sendJson(response, 500, { ok: false, error: error instanceof Error ? error.message : String(error) });
+      });
+    },
+  }));
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'prefix',
+    path: EMBED_PREFIX,
+    handler(request, response) {
+      if (!requireAdmission(request, response)) return;
+      const match = /^\/__dreammate\/embed\/([^/]+)(\/.*)?$/.exec(new URL(request.url ?? '/', 'http://invalid').pathname);
+      const rawKey = match ? decodeURIComponent(match[1]) : undefined;
+      const target = resolveTarget(config, rawKey);
+      if (!target) {
+        sendJson(response, 404, { error: 'unknown device' });
+        return;
+      }
+      const path = upstreamTarget(request.url, rawKey, EMBED_PREFIX);
+      if (!path) {
+        sendJson(response, 404, { error: 'invalid embed path' });
+        return;
+      }
+      switcher.proxyEmbedHttp(request, response, target, path);
+    },
+  }));
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',

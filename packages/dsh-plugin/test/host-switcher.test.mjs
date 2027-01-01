@@ -7,21 +7,27 @@ import { connect } from 'node:net';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   CONTROL_PATH,
+  EMBED_PREFIX,
   PROXY_PREFIX,
+  SESSION_OWNER_PREFIX,
   activeDeviceId,
   activeTarget,
   activeTargetKey,
   apply,
   buildBootScript,
+  buildEmbedBootScript,
+  buildEmbedUrl,
   buildShellBootScript,
   createHostSwitcher,
   injectBootScript,
+  injectEmbedScripts,
   injectShellScripts,
   isDataPath,
   isSwitcherPath,
   publicDevice,
   publicTarget,
   resolveHostSwitcherConfig,
+  rewriteEmbedHtmlAssets,
   SHELL_OWNED_STREAMS,
   upstreamTarget,
 } from '../src/host-switcher.js';
@@ -921,4 +927,227 @@ test('shell switcher docks strictly inside sidebar footer on H5/collapsed DSH an
   const floatRoot = nonDsh.body.children.find((el) => el.id === '__dm_shell_switcher__');
   assert.ok(floatRoot, 'non-DSH target page must retain floating fallback');
   assert.equal(floatRoot.className, 'dms-floating');
+});
+
+test('embed HTML rewrite and boot script isolate traffic to target proxy without touching cookies', () => {
+  const resolved = resolveHostSwitcherConfig({
+    devices: [
+      {
+        id: 'mac',
+        label: 'Mac',
+        local: true,
+        defaultProfile: 'desk',
+        profiles: [
+          { id: 'desk', label: 'Desk', url: 'http://127.0.0.1:3472' },
+          { id: 'superagent', label: 'SuperAgent', mode: 'shell', url: 'http://127.0.0.1:3082', token: 'sa-secret' },
+        ],
+      },
+    ],
+  });
+  const target = resolved.targets.find((item) => item.targetKey === 'mac--superagent');
+  assert.equal(
+    buildEmbedUrl('mac--superagent', 'session-d9807eb4-eb98-441d-94f5-05a992e6317d'),
+    `${EMBED_PREFIX}/mac--superagent/?__dm_session=session-d9807eb4-eb98-441d-94f5-05a992e6317d`,
+  );
+
+  const rawHtml = '<html><head><link rel="stylesheet" href="/assets/app.css"><link rel="stylesheet" href="./assets/index.css"><script src="plugins/??a/client.js&amp;rev=1"></script><script src="/plugins/main.js"></script><script src="//cdn.example.com/x.js"></script><a href="/__dreammate/hosts">h</a></head><body>ok</body></html>';
+  const rewritten = rewriteEmbedHtmlAssets(rawHtml, 'mac--superagent');
+  assert.match(rewritten, /href="\/__dreammate\/proxy\/mac--superagent\/assets\/app\.css"/);
+  assert.match(rewritten, /href="\/__dreammate\/proxy\/mac--superagent\/assets\/index\.css"/);
+  assert.match(rewritten, /src="\/__dreammate\/proxy\/mac--superagent\/plugins\/\?\?a\/client\.js&amp;rev=1"/);
+  assert.match(rewritten, /src="\/__dreammate\/proxy\/mac--superagent\/plugins\/main\.js"/);
+  assert.match(rewritten, /src="\/\/cdn\.example\.com\/x\.js"/);
+  assert.match(rewritten, /href="\/__dreammate\/hosts"/);
+
+  const injected = injectEmbedScripts(rawHtml, resolved, target);
+  assert.match(injected, /__dm_embed_style__/);
+  assert.match(injected, /\[data-slot="sidebar"\]/);
+  assert.match(injected, /window\.__DSH_EMBED_MODE__/);
+  assert.doesNotMatch(injected, /sa-secret/);
+
+  // Execute the embed boot script in a sandboxed VM and verify fetch/WS rewrite + __dm_embed=1 flag.
+  const scriptCode = buildEmbedBootScript(resolved, target).match(/<script>([\s\S]*?)<\/script>/)?.[1];
+  assert.ok(scriptCode);
+  const fetched = [];
+  const wsUrls = [];
+  function FakeWS(url) { wsUrls.push(String(url)); }
+  const sandbox = {
+    URL,
+    URLSearchParams,
+    location: new URL('http://127.0.0.1:3472/__dreammate/embed/mac--superagent/?__dm_session=session-abc'),
+    fetch: (input) => { fetched.push(String(input)); return Promise.resolve(); },
+    WebSocket: FakeWS,
+    EventSource: undefined,
+    addEventListener: () => {},
+    parent: null,
+  };
+  sandbox.window = sandbox;
+  vm.runInNewContext(scriptCode, sandbox);
+
+  assert.equal(sandbox.__DSH_EMBED_MODE__.targetKey, 'mac--superagent');
+  assert.equal(sandbox.__DSH_EMBED_MODE__.sessionId, 'session-abc');
+  assert.equal(sandbox.__DSH_EMBED_PENDING_SESSION__, 'session-abc');
+
+  sandbox.fetch('/plugins/foo.js');
+  sandbox.fetch('plugins/??rel.js');
+  sandbox.fetch('/api/session/list');
+  sandbox.fetch('/__dreammate/hosts');
+  new sandbox.WebSocket('ws://127.0.0.1:3472/api/remote.mux');
+
+  assert.deepEqual(fetched, [
+    'http://127.0.0.1:3472/__dreammate/proxy/mac--superagent/plugins/foo.js',
+    'http://127.0.0.1:3472/__dreammate/proxy/mac--superagent/plugins/??rel.js',
+    'http://127.0.0.1:3472/__dreammate/proxy/mac--superagent/api/session/list',
+    '/__dreammate/hosts',
+  ]);
+  assert.deepEqual(wsUrls, [
+    'ws://127.0.0.1:3472/__dreammate/proxy/mac--superagent/api/remote.mux?__dm_embed=1',
+  ]);
+});
+
+test('apply serves /__dreammate/sessions/:id/owner and stateless /__dreammate/embed/:targetKey (including local loopback cookie passthrough)', async (t) => {
+  const upstreamCookies = [];
+  const upstream = createServer((req, res) => {
+    const u = new URL(req.url ?? '/', 'http://upstream.invalid');
+    if (u.pathname === '/connect') {
+      res.writeHead(302, { 'set-cookie': 'dsh_session=sa-cookie; Path=/; HttpOnly', location: '/' });
+      res.end();
+      return;
+    }
+    upstreamCookies.push({ url: req.url, cookie: req.headers.cookie, host: req.headers.host });
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end('<html><head><script src="/app.js"></script></head><body><main>Target Chat</main></body></html>');
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => upstream.close(resolve)));
+
+  const routes = [];
+  const disposers = [];
+  const ctx = {
+    connection: { admit: () => ({ ok: true }) },
+    webServer: {
+      protocol: 'http:',
+      register(entry) { routes.push(entry); return () => {}; },
+      registerUpgrade() { return () => {}; },
+      tapIndex() { return () => {}; },
+    },
+    effect(fn) { disposers.push(fn()); },
+  };
+
+  const mockResolver = {
+    async resolveOwner(sessionId, _cfg, { activeTarget: active }) {
+      if (sessionId === 'session-owned-by-sa') {
+        return {
+          ok: true,
+          sessionId,
+          owned: true,
+          self: active?.targetKey === 'mac--superagent',
+          external: false,
+          targetKey: 'mac--superagent',
+          deviceId: 'mac',
+          deviceLabel: 'Mac',
+          profileId: 'superagent',
+          label: 'SuperAgent',
+          mode: 'shell',
+        };
+      }
+      return { ok: true, sessionId, owned: false };
+    },
+  };
+
+  await apply(ctx, {
+    devices: [
+      {
+        id: 'mac',
+        label: 'Mac',
+        local: true,
+        defaultProfile: 'desk',
+        profiles: [
+          // Local target without dedicated token: must reuse incoming browser cookie when embedded.
+          { id: 'desk', label: 'Desk', local: true, url: `http://127.0.0.1:${upstream.address().port}` },
+          { id: 'superagent', label: 'SuperAgent', mode: 'shell', url: `http://127.0.0.1:${upstream.address().port}`, token: 'sa-secret' },
+        ],
+      },
+    ],
+  }, { sessionLockResolver: mockResolver });
+
+  const dispatch = (method, url, headers = {}) => new Promise((resolve) => {
+    const pathname = new URL(url, 'http://127.0.0.1').pathname;
+    const exact = routes.find((r) => r.kind === 'exact' && r.path === pathname);
+    const prefix = routes.find((r) => r.kind === 'prefix' && (pathname === r.path || pathname.startsWith(`${r.path}/`)));
+    const route = exact ?? prefix;
+    assert.ok(route, `expected route for ${url}`);
+    const chunks = [];
+    const res = {
+      statusCode: 200,
+      headers: {},
+      headersSent: false,
+      writableEnded: false,
+      destroyed: false,
+      setHeader(k, v) { this.headers[k.toLowerCase()] = v; },
+      writeHead(code, msgOrHeaders, maybeHeaders) {
+        this.statusCode = code;
+        const hdrs = typeof msgOrHeaders === 'object' ? msgOrHeaders : (maybeHeaders ?? {});
+        for (const [k, v] of Object.entries(hdrs)) this.headers[k.toLowerCase()] = v;
+        this.headersSent = true;
+      },
+      write(chunk) { chunks.push(Buffer.from(chunk)); return true; },
+      end(chunk) {
+        if (chunk) chunks.push(Buffer.from(chunk));
+        this.writableEnded = true;
+        resolve({ status: this.statusCode, headers: this.headers, body: Buffer.concat(chunks).toString('utf8') });
+      },
+      on() {},
+      once() {},
+      emit() {},
+      destroy() { this.destroyed = true; },
+    };
+    const req = { method, url, headers, on() {}, pipe() {} };
+    route.handler(req, res);
+  });
+
+  // 1. Owner lookup from desk sees superagent + embedUrl.
+  const ownerRes = await dispatch('GET', `${SESSION_OWNER_PREFIX}/session-owned-by-sa/owner`);
+  assert.equal(ownerRes.status, 200);
+  const ownerBody = JSON.parse(ownerRes.body);
+  assert.equal(ownerBody.owned, true);
+  assert.equal(ownerBody.self, false);
+  assert.equal(ownerBody.targetKey, 'mac--superagent');
+  assert.equal(ownerBody.embedUrl, `${EMBED_PREFIX}/mac--superagent/?__dm_session=session-owned-by-sa`);
+
+  // 2. Owner lookup from superagent cookie marks self=true and omits embedUrl.
+  const selfRes = await dispatch('GET', `${SESSION_OWNER_PREFIX}/session-owned-by-sa/owner`, {
+    cookie: 'dsh_dreammate_host=mac--superagent',
+  });
+  const selfBody = JSON.parse(selfRes.body);
+  assert.equal(selfBody.self, true);
+  assert.equal(selfBody.embedUrl, undefined);
+
+  // 3. Invalid sessionId is rejected with 400.
+  const badRes = await dispatch('GET', `${SESSION_OWNER_PREFIX}/bad%20id/owner`);
+  assert.equal(badRes.status, 400);
+
+  // 4. Embed route for superagent proxies HTML, injects embed boot, rewrites assets, and sets NO preference cookie.
+  const embedSa = await dispatch('GET', `${EMBED_PREFIX}/mac--superagent/?__dm_session=session-owned-by-sa`, {
+    accept: 'text/html',
+  });
+  assert.equal(embedSa.status, 200);
+  assert.equal(embedSa.headers['set-cookie'], undefined);
+  assert.match(embedSa.body, /src="\/__dreammate\/proxy\/mac--superagent\/app\.js"/);
+  assert.match(embedSa.body, /__DSH_EMBED_MODE__/);
+
+  // 5. Bidirectional embed: local `mac--desk` (no token) reuses incoming browser cookie cleanly,
+  // strips `dsh_dreammate_host` to avoid shell-proxy self-loop, and preserves incoming Host so
+  // origin-scoped local auth cookies pass admission instead of 401 -> redirect loop.
+  const embedDesk = await dispatch('GET', `${EMBED_PREFIX}/mac--desk/?__dm_session=session-desk-1`, {
+    accept: 'text/html',
+    host: 'scott-mac.tailfb4720.ts.net:3080',
+    cookie: 'dsh_session=local-browser-cookie; dsh_dreammate_host=mac--superagent',
+  });
+  assert.equal(embedDesk.status, 200);
+  assert.match(embedDesk.body, /src="\/__dreammate\/proxy\/mac--desk\/app\.js"/);
+  const deskHit = upstreamCookies.find((entry) => entry.cookie?.includes('dsh_session=local-browser-cookie'));
+  assert.ok(deskHit, 'local embed must forward incoming browser session cookie when no dedicated token is configured');
+  assert.ok(!deskHit.cookie.includes('dsh_dreammate_host='), 'local embed must strip switcher preference cookie to prevent proxy loop');
+  assert.equal(deskHit.host, 'scott-mac.tailfb4720.ts.net:3080', 'local embed must preserve incoming Host header for origin-scoped auth cookies');
 });

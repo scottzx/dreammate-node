@@ -127,6 +127,10 @@ window.__ModuleLoader__.load({
       'hostSwitcher.uiBadge': 'UI',
       'hostSwitcher.switching': '切换中…',
       'hostSwitcher.failed': '切换失败',
+      'embed.banner': '正在通过 {target} 操作此会话',
+      'embed.switchFull': '切到该环境',
+      'embed.close': '关闭',
+      'embed.loading': '正在连接目标环境…',
     };
 
     const en = {
@@ -171,6 +175,10 @@ window.__ModuleLoader__.load({
       'hostSwitcher.uiBadge': 'UI',
       'hostSwitcher.switching': 'Switching…',
       'hostSwitcher.failed': 'Switch failed',
+      'embed.banner': 'Operating this session via {target}',
+      'embed.switchFull': 'Switch environment',
+      'embed.close': 'Close',
+      'embed.loading': 'Connecting to target environment…',
     };
 
     function useRowConfig(api, rowId, toDraft) {
@@ -721,6 +729,704 @@ window.__ModuleLoader__.load({
       );
     }
 
+    const EMBED_PANEL_KEY = 'dreammate-embedded-session';
+    const EMBED_STYLE = `
+.dm-embed-root { display: flex; flex-direction: column; width: 100%; height: 100%; min-width: 0; min-height: 0; background: var(--dsw-alias-bg-base, transparent); }
+.dm-embed-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; height: 36px; padding: 0 12px; flex: none; border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.22)); background: var(--dsw-alias-bg-layer-1, rgba(128,128,128,0.06)); font-size: 12px; color: var(--dsw-alias-label-secondary); }
+.dm-embed-info { display: flex; align-items: center; gap: 7px; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.dm-embed-dot { width: 7px; height: 7px; border-radius: 999px; flex: none; background: var(--dsw-alias-state-business-primary, #3b82f6); }
+.dm-embed-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+.dm-embed-btn { height: 24px; padding: 0 8px; border-radius: var(--dsw-radius-sm, 6px); border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.28)); background: transparent; color: var(--dsw-alias-label-primary); font: inherit; font-size: 11px; cursor: pointer; }
+.dm-embed-btn:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.12)); }
+.dm-embed-frame { flex: 1 1 auto; width: 100%; height: 100%; border: 0; background: transparent; }
+`;
+
+    function readServiceSafe(ctx, name) {
+      if (typeof ctx?.get === 'function') {
+        try { return ctx.get(name); } catch { /* ignore strict proxy */ }
+      }
+      try { return ctx?.[name]; } catch { return undefined; }
+    }
+
+    function resolveTargetDisplay(hs, targetKey, fallbackDevice, fallbackProfile) {
+      const devices = Array.isArray(hs?.devices) ? hs.devices : [];
+      for (const d of devices) {
+        const profiles = Array.isArray(d.profiles) ? d.profiles : [];
+        for (const p of profiles) {
+          if (p.targetKey === targetKey) {
+            const dl = fallbackDevice || d.label || d.id;
+            const pl = fallbackProfile || p.label || p.id;
+            return dl && pl && dl !== pl ? `${dl} · ${pl}` : (pl || dl || targetKey);
+          }
+        }
+      }
+      const dl = fallbackDevice || '';
+      const pl = fallbackProfile || '';
+      return dl && pl && dl !== pl ? `${dl} · ${pl}` : (pl || dl || targetKey);
+    }
+
+    function mountEmbeddedSessionController(ctx, t) {
+      if (window.location.protocol !== 'http:' && window.location.protocol !== 'https:') return;
+
+      // Inside an embedded target iframe: register the native session opener so the
+      // outer host can deep-link or hot-switch sessions without reloading the iframe.
+      if (window.__DSH_EMBED_MODE__) {
+        const openInsideEmbed = async (sessionId) => {
+          if (!sessionId || typeof sessionId !== 'string') return false;
+          const sessions = readServiceSafe(ctx, 'sessions');
+          const uiWorkspace = readServiceSafe(ctx, 'uiWorkspace');
+          if (typeof uiWorkspace?.openSession !== 'function') return false;
+          const hasSummary = Boolean(sessions?.list?.getSnapshot?.()?.byId?.[sessionId]);
+          if (!hasSummary && typeof sessions?.refresh === 'function') {
+            try { await sessions.refresh(); } catch { /* best-effort */ }
+          }
+          try {
+            uiWorkspace.openSession(sessionId);
+            return true;
+          } catch {
+            if (typeof sessions?.refresh === 'function') {
+              try { await sessions.refresh(); } catch { /* ignore */ }
+            }
+            try { uiWorkspace.openSession(sessionId); return true; } catch { return false; }
+          }
+        };
+
+        const bindOpener = (scopeCtx) => {
+          const prev = window.__DSH_EMBED_OPEN_SESSION__;
+          window.__DSH_EMBED_OPEN_SESSION__ = (sid) => openInsideEmbed(sid);
+          const pending = window.__DSH_EMBED_PENDING_SESSION__;
+          if (pending) void openInsideEmbed(pending);
+          scopeCtx.effect(() => () => {
+            if (window.__DSH_EMBED_OPEN_SESSION__ !== prev) window.__DSH_EMBED_OPEN_SESSION__ = prev;
+          });
+        };
+
+        if (typeof ctx.inject === 'function') {
+          ctx.inject(['uiWorkspace'], bindOpener);
+        } else if (readServiceSafe(ctx, 'uiWorkspace')) {
+          bindOpener(ctx);
+        }
+        return;
+      }
+
+      // Outer host shell: register a native `main` panel for embedded sessions so the
+      // left sidebar remains completely untouched while the right conversation pane
+      // loads any target device/profile session on demand.
+      const embedState = { current: null, listeners: new Set(), frameWindow: null, dismissedSessionId: '' };
+      const takeoverCooldown = new Map();
+      const notifyEmbed = () => {
+        for (const fn of embedState.listeners) {
+          try { fn(embedState.current); } catch { /* ignore */ }
+        }
+      };
+
+      const extractSessionId = (raw) => {
+        if (typeof raw === 'string') return raw.trim();
+        if (raw && typeof raw === 'object') {
+          if (typeof raw.sessionId === 'string' && raw.sessionId.trim()) return raw.sessionId.trim();
+          if (typeof raw.id === 'string' && raw.id.trim()) return raw.id.trim();
+        }
+        return '';
+      };
+
+      const findFallbackTargetByPreset = (sessionId, explicitPreset) => {
+        const hs = ensureHs();
+        const sessions = readServiceSafe(ctx, 'sessions');
+        const recordedPreset = explicitPreset
+          || sessions?.list?.getSnapshot?.()?.byId?.[sessionId]?.projectionValues?.agentPreset
+          || '';
+        const isSuperagentSession = /^orchestrator-/i.test(sessionId)
+          || /^dsh-superagent-/i.test(String(recordedPreset));
+        if (!isSuperagentSession) return null;
+        const devices = Array.isArray(hs.devices) ? hs.devices : [];
+        const localDevice = devices.find((d) => d.local) || devices.find((d) => d.id === hs.localDeviceId);
+        const profiles = Array.isArray(localDevice?.profiles) ? localDevice.profiles : [];
+        const target = profiles.find((p) => String(p.id || '').toLowerCase() === 'superagent');
+        if (!target || !target.targetKey || target.targetKey === hs.activeTargetKey) return null;
+        return {
+          ok: true,
+          sessionId,
+          owned: false,
+          self: false,
+          external: false,
+          fallback: 'preset',
+          targetKey: target.targetKey,
+          deviceId: target.deviceId || localDevice?.id,
+          deviceLabel: localDevice?.label || localDevice?.id,
+          profileId: target.id,
+          label: target.label || target.id,
+          mode: target.mode,
+        };
+      };
+
+      const ensureHs = () => {
+        window.__DSH_HOST_SWITCHER__ = window.__DSH_HOST_SWITCHER__ || {};
+        return window.__DSH_HOST_SWITCHER__;
+      };
+
+      const buildUrl = (targetKey, sessionId) => {
+        const hs = ensureHs();
+        if (typeof hs.buildEmbedUrl === 'function') return hs.buildEmbedUrl(targetKey, sessionId);
+        const base = `/__dreammate/embed/${encodeURIComponent(String(targetKey || ''))}/`;
+        return sessionId ? `${base}?__dm_session=${encodeURIComponent(String(sessionId))}` : base;
+      };
+
+      const resolveOwner = (sessionId, opts) => {
+        const hs = ensureHs();
+        if (typeof hs.resolveSessionOwner === 'function') return hs.resolveSessionOwner(sessionId, opts);
+        if (!sessionId) return Promise.resolve({ ok: false, owned: false });
+        const q = opts?.fresh ? '?fresh=1' : '';
+        return fetch(`/__dreammate/sessions/${encodeURIComponent(String(sessionId))}/owner${q}`, { credentials: 'same-origin' })
+          .then((r) => (r.ok ? r.json() : { ok: false, owned: false }))
+          .catch(() => ({ ok: false, owned: false }));
+      };
+
+      const DEFAULT_EMBED_IDLE_TTL_MS = 10 * 60 * 1000;
+      const MAX_KEEPALIVE_FRAMES = 3;
+      const iframePool = new Map();
+      let activeSlotEl = null;
+
+      const getEmbedIdleTtlMs = () => {
+        const hs = ensureHs();
+        const raw = Number(hs.embedIdleTtlMs);
+        if (Number.isFinite(raw) && raw >= 1000) return raw;
+        return DEFAULT_EMBED_IDLE_TTL_MS;
+      };
+
+      const ensureKeepAliveLayer = () => {
+        let layer = document.getElementById('__dm_embed_keepalive_layer__');
+        if (layer) return layer;
+        if (!document.getElementById('__dm_client_embed_style__')) {
+          const styleEl = document.createElement('style');
+          styleEl.id = '__dm_client_embed_style__';
+          styleEl.textContent = EMBED_STYLE + `
+#__dm_client_embed_host__ { position: fixed; top: 0; right: 0; bottom: 0; left: 0; z-index: 950; display: none; flex-direction: column; background: var(--dsw-alias-bg-base, #fff); }
+#__dm_client_embed_host__.dm-open { display: flex; }
+#__dm_embed_keepalive_layer__ { position: fixed; z-index: 60; display: none; pointer-events: auto; background: var(--dsw-alias-bg-base, transparent); }
+#__dm_embed_keepalive_layer__.dm-overlay-z { z-index: 960; }
+#__dm_embed_keepalive_layer__ > iframe.dm-embed-frame { width: 100%; height: 100%; border: 0; display: none; }
+#__dm_embed_keepalive_layer__ > iframe.dm-embed-frame.dm-frame-active { display: block; }
+.dm-embed-frame-slot { flex: 1 1 auto; width: 100%; height: 100%; min-width: 0; min-height: 0; }
+`;
+          document.head.appendChild(styleEl);
+        }
+        layer = document.createElement('div');
+        layer.id = '__dm_embed_keepalive_layer__';
+        document.body.appendChild(layer);
+        return layer;
+      };
+
+      const syncKeepAliveLayerBounds = () => {
+        const layer = document.getElementById('__dm_embed_keepalive_layer__');
+        if (!layer) return;
+        if (!embedState.current || !activeSlotEl || !document.body?.contains(activeSlotEl)) {
+          layer.style.display = 'none';
+          return;
+        }
+        const rect = activeSlotEl.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) {
+          layer.style.display = 'none';
+          return;
+        }
+        layer.style.left = `${Math.round(rect.left)}px`;
+        layer.style.top = `${Math.round(rect.top)}px`;
+        layer.style.width = `${Math.round(rect.width)}px`;
+        layer.style.height = `${Math.round(rect.height)}px`;
+        layer.style.display = 'block';
+        const inOverlay = Boolean(activeSlotEl.closest('#__dm_client_embed_host__'));
+        layer.classList.toggle('dm-overlay-z', inOverlay);
+      };
+
+      const destroyPoolEntry = (targetKey) => {
+        const entry = iframePool.get(targetKey);
+        if (!entry) return;
+        if (entry.idleTimer) {
+          clearTimeout(entry.idleTimer);
+          entry.idleTimer = null;
+        }
+        iframePool.delete(targetKey);
+        if (embedState.frameWindow === entry.iframe.contentWindow) {
+          embedState.frameWindow = null;
+        }
+        try { entry.iframe.src = 'about:blank'; } catch { /* ignore */ }
+        try { entry.iframe.remove(); } catch { /* ignore */ }
+      };
+
+      const scheduleIdleDestroy = (targetKey) => {
+        const entry = iframePool.get(targetKey);
+        if (!entry) return;
+        if (entry.idleTimer) clearTimeout(entry.idleTimer);
+        entry.hiddenAt = Date.now();
+        const ttl = getEmbedIdleTtlMs();
+        entry.idleTimer = setTimeout(() => {
+          const cur = iframePool.get(targetKey);
+          if (!cur) return;
+          if (embedState.current && embedState.current.targetKey === targetKey) return;
+          destroyPoolEntry(targetKey);
+        }, ttl);
+      };
+
+      const parkInactiveFrames = (activeTargetKey) => {
+        for (const [key, entry] of iframePool.entries()) {
+          if (key === activeTargetKey) {
+            if (entry.idleTimer) {
+              clearTimeout(entry.idleTimer);
+              entry.idleTimer = null;
+            }
+            entry.hiddenAt = 0;
+            entry.iframe.classList.add('dm-frame-active');
+          } else {
+            entry.iframe.classList.remove('dm-frame-active');
+            if (!entry.idleTimer) scheduleIdleDestroy(key);
+          }
+        }
+        // Evict oldest parked frames if over keep-alive limit.
+        if (iframePool.size > MAX_KEEPALIVE_FRAMES) {
+          const parked = [...iframePool.entries()]
+            .filter(([key]) => key !== activeTargetKey)
+            .sort((a, b) => (a[1].hiddenAt || 0) - (b[1].hiddenAt || 0));
+          while (iframePool.size > MAX_KEEPALIVE_FRAMES && parked.length > 0) {
+            const [evictKey] = parked.shift();
+            destroyPoolEntry(evictKey);
+          }
+        }
+      };
+
+      const acquirePoolFrame = (targetKey, sessionId, title) => {
+        if (!document.body) return null;
+        const layer = ensureKeepAliveLayer();
+        let entry = iframePool.get(targetKey);
+        if (entry) {
+          if (entry.idleTimer) {
+            clearTimeout(entry.idleTimer);
+            entry.idleTimer = null;
+          }
+          entry.hiddenAt = 0;
+          if (title) entry.iframe.setAttribute('title', title);
+          if (sessionId && entry.lastSessionId !== sessionId) {
+            entry.lastSessionId = sessionId;
+            if (entry.loaded && entry.iframe.contentWindow) {
+              try {
+                entry.iframe.contentWindow.postMessage({ type: 'dreammate:embed-open-session', sessionId }, window.location.origin);
+              } catch { /* ignore */ }
+            }
+          }
+          return entry;
+        }
+        const iframe = document.createElement('iframe');
+        iframe.className = 'dm-embed-frame';
+        iframe.setAttribute('data-dm-pool-target', targetKey);
+        iframe.setAttribute('title', title || targetKey);
+        entry = {
+          targetKey,
+          iframe,
+          loaded: false,
+          lastSessionId: sessionId || '',
+          idleTimer: null,
+          hiddenAt: 0,
+        };
+        iframe.addEventListener('load', () => {
+          entry.loaded = true;
+          const active = embedState.current;
+          if (active && active.targetKey === targetKey) {
+            embedState.frameWindow = iframe.contentWindow;
+            const sid = active.sessionId || entry.lastSessionId;
+            if (sid && iframe.contentWindow) {
+              entry.lastSessionId = sid;
+              try {
+                iframe.contentWindow.postMessage({ type: 'dreammate:embed-open-session', sessionId: sid }, window.location.origin);
+              } catch { /* ignore */ }
+            }
+          }
+        });
+        iframe.setAttribute('src', buildUrl(targetKey, sessionId));
+        layer.appendChild(iframe);
+        iframePool.set(targetKey, entry);
+        return entry;
+      };
+
+      const ensureOverlayHost = () => {
+        let host = document.getElementById('__dm_client_embed_host__');
+        if (host) return host;
+        ensureKeepAliveLayer();
+
+        host = document.createElement('div');
+        host.id = '__dm_client_embed_host__';
+        const bar = document.createElement('div');
+        bar.className = 'dm-embed-bar';
+        const info = document.createElement('div');
+        info.className = 'dm-embed-info';
+        const dot = document.createElement('span');
+        dot.className = 'dm-embed-dot';
+        const label = document.createElement('span');
+        label.className = 'dm-embed-label';
+        info.appendChild(dot);
+        info.appendChild(label);
+        const actions = document.createElement('div');
+        actions.className = 'dm-embed-actions';
+        const switchBtn = document.createElement('button');
+        switchBtn.type = 'button';
+        switchBtn.className = 'dm-embed-btn';
+        switchBtn.textContent = t('embed.switchFull');
+        switchBtn.addEventListener('click', () => {
+          const active = embedState.current;
+          if (!active?.targetKey) return;
+          fetch(`/__dreammate/hosts/${encodeURIComponent(active.targetKey)}/activate`, {
+            method: 'POST',
+            credentials: 'same-origin',
+          }).then((res) => { if (res.ok) window.location.reload(); }).catch(() => {});
+        });
+        const closeBtn = document.createElement('button');
+        closeBtn.type = 'button';
+        closeBtn.className = 'dm-embed-btn';
+        closeBtn.textContent = t('embed.close');
+        closeBtn.addEventListener('click', () => closeEmbeddedSession({ userDismissed: true }));
+        actions.appendChild(switchBtn);
+        actions.appendChild(closeBtn);
+        bar.appendChild(info);
+        bar.appendChild(actions);
+
+        const slot = document.createElement('div');
+        slot.className = 'dm-embed-frame-slot';
+        host.appendChild(bar);
+        host.appendChild(slot);
+        document.body.appendChild(host);
+        return host;
+      };
+
+      const syncOverlayBounds = (host) => {
+        const sidebar = document.querySelector('[data-slot="sidebar"],aside[class*="sidebar" i],[class*="_sidebar_"]');
+        let left = 0;
+        if (sidebar) {
+          const rect = sidebar.getBoundingClientRect();
+          if (rect.width > 0 && rect.left <= 2 && rect.width < window.innerWidth * 0.6) {
+            left = Math.round(rect.right);
+          }
+        }
+        host.style.left = `${left}px`;
+      };
+
+      const showOverlayFallback = (state) => {
+        if (!document.body) return;
+        const host = ensureOverlayHost();
+        const label = host.querySelector('.dm-embed-label');
+        if (label) label.textContent = t('embed.banner').replace('{target}', state.targetLabel || state.targetKey);
+        host.classList.add('dm-open');
+        host.setAttribute('data-dm-embed-overlay-target', state.targetKey);
+        syncOverlayBounds(host);
+        activeSlotEl = host.querySelector('.dm-embed-frame-slot');
+        const entry = acquirePoolFrame(state.targetKey, state.sessionId, state.targetLabel || state.targetKey);
+        parkInactiveFrames(state.targetKey);
+        if (entry?.iframe?.contentWindow) embedState.frameWindow = entry.iframe.contentWindow;
+        syncKeepAliveLayerBounds();
+      };
+
+      const hideOverlayFallback = () => {
+        const host = document.getElementById('__dm_client_embed_host__');
+        if (!host) return;
+        host.classList.remove('dm-open');
+        host.removeAttribute('data-dm-embed-overlay-target');
+        if (activeSlotEl && host.contains(activeSlotEl)) activeSlotEl = null;
+      };
+
+      const openEmbeddedSession = (opts) => {
+        if (!opts || !opts.targetKey) return false;
+        const targetKey = String(opts.targetKey);
+        const sessionId = opts.sessionId ? String(opts.sessionId) : '';
+        const hs = ensureHs();
+        const targetLabel = resolveTargetDisplay(hs, targetKey, opts.deviceLabel, opts.profileLabel);
+        const entry = acquirePoolFrame(targetKey, sessionId, targetLabel);
+        const nextState = {
+          targetKey,
+          sessionId,
+          targetLabel,
+          url: buildUrl(targetKey, sessionId),
+        };
+        embedState.current = nextState;
+        embedState.frameWindow = entry?.iframe?.contentWindow ?? null;
+        parkInactiveFrames(targetKey);
+        const layout = readServiceSafe(ctx, 'layout');
+        let usedPanel = false;
+        if (typeof layout?.selectPanel === 'function') {
+          try {
+            layout.selectPanel(EMBED_PANEL_KEY);
+            usedPanel = true;
+          } catch { /* fallback to overlay */ }
+        }
+        notifyEmbed();
+        if (!usedPanel) {
+          showOverlayFallback(nextState);
+        } else {
+          // If the host ignored selectPanel(EMBED_PANEL_KEY) (e.g. non-sidebar key),
+          // fall back to the right-pane overlay so the session still opens seamlessly.
+          setTimeout(() => {
+            if (!embedState.current || embedState.current.targetKey !== nextState.targetKey) return;
+            const mounted = document.querySelector(`[data-dm-embed-target="${nextState.targetKey}"]`);
+            if (!mounted) showOverlayFallback(embedState.current);
+          }, 120);
+        }
+        return true;
+      };
+
+      const closeEmbeddedSession = ({ restoreConversation = true, userDismissed = false } = {}) => {
+        const closingSid = embedState.current?.sessionId || '';
+        if (userDismissed && closingSid) {
+          embedState.dismissedSessionId = closingSid;
+        }
+        if (!embedState.current) return;
+        embedState.current = null;
+        embedState.frameWindow = null;
+        activeSlotEl = null;
+        hideOverlayFallback();
+        parkInactiveFrames(null);
+        syncKeepAliveLayerBounds();
+        notifyEmbed();
+        if (restoreConversation) {
+          const layout = readServiceSafe(ctx, 'layout');
+          try {
+            if (typeof layout?.selectPanel === 'function') layout.selectPanel(null);
+          } catch { /* ignore */ }
+        }
+      };
+
+      const tryTakeOverLockedSession = async (rawSessionId, opts = {}) => {
+        const sessionId = extractSessionId(rawSessionId);
+        if (!sessionId) return { handled: false };
+        if (embedState.current && embedState.current.sessionId === sessionId) {
+          return { handled: true, targetKey: embedState.current.targetKey };
+        }
+        if (!opts.force && embedState.dismissedSessionId === sessionId) {
+          return { handled: false, dismissed: true };
+        }
+        const nowMs = Date.now();
+        const last = takeoverCooldown.get(sessionId) ?? 0;
+        if (!opts.force && nowMs - last < 2000) {
+          return { handled: false, debounced: true };
+        }
+        takeoverCooldown.set(sessionId, nowMs);
+        let owner = await resolveOwner(sessionId, opts);
+        if (!(owner && owner.ok && owner.owned && !owner.self && !owner.external && owner.targetKey)) {
+          const fallbackOwner = findFallbackTargetByPreset(sessionId, opts.preset);
+          if (fallbackOwner) owner = fallbackOwner;
+        }
+        if (owner && owner.ok && !owner.self && !owner.external && owner.targetKey && (owner.owned || owner.fallback)) {
+          embedState.dismissedSessionId = '';
+          openEmbeddedSession({
+            targetKey: owner.targetKey,
+            sessionId,
+            deviceLabel: owner.deviceLabel,
+            profileLabel: owner.label || owner.profileId,
+          });
+          return { handled: true, targetKey: owner.targetKey, owner };
+        }
+        return { handled: false, owner };
+      };
+
+      function EmbeddedSessionPanel() {
+        const [active, setActive] = useState(embedState.current);
+        const slotRef = React.useRef(null);
+
+        useEffect(() => {
+          const listener = (next) => setActive(next ? { ...next } : null);
+          embedState.listeners.add(listener);
+          return () => { embedState.listeners.delete(listener); };
+        }, []);
+
+        useEffect(() => {
+          const slot = slotRef.current;
+          if (!active || !slot) {
+            if (activeSlotEl === slot) activeSlotEl = null;
+            syncKeepAliveLayerBounds();
+            return undefined;
+          }
+          activeSlotEl = slot;
+          const entry = acquirePoolFrame(active.targetKey, active.sessionId, active.targetLabel || active.targetKey);
+          parkInactiveFrames(active.targetKey);
+          if (entry?.iframe?.contentWindow) embedState.frameWindow = entry.iframe.contentWindow;
+          syncKeepAliveLayerBounds();
+          const onResize = () => syncKeepAliveLayerBounds();
+          window.addEventListener('resize', onResize);
+          let ro = null;
+          if (typeof ResizeObserver === 'function') {
+            ro = new ResizeObserver(onResize);
+            ro.observe(slot);
+          }
+          return () => {
+            window.removeEventListener('resize', onResize);
+            if (ro) ro.disconnect();
+            if (activeSlotEl === slot) {
+              activeSlotEl = null;
+              parkInactiveFrames(null);
+              syncKeepAliveLayerBounds();
+            }
+          };
+        }, [active?.targetKey, active?.sessionId, active?.targetLabel]);
+
+        if (!active) return null;
+
+        const switchFull = () => {
+          fetch(`/__dreammate/hosts/${encodeURIComponent(active.targetKey)}/activate`, {
+            method: 'POST',
+            credentials: 'same-origin',
+          }).then((res) => {
+            if (res.ok) window.location.reload();
+          }).catch(() => {});
+        };
+
+        return h('div', { className: 'dm-embed-root', 'data-dm-embed-target': active.targetKey },
+          h('style', null, EMBED_STYLE),
+          h('div', { className: 'dm-embed-bar' },
+            h('div', { className: 'dm-embed-info' },
+              h('span', { className: 'dm-embed-dot', 'aria-hidden': 'true' }),
+              h('span', null, t('embed.banner').replace('{target}', active.targetLabel || active.targetKey)),
+            ),
+            h('div', { className: 'dm-embed-actions' },
+              h('button', { type: 'button', className: 'dm-embed-btn', onClick: switchFull }, t('embed.switchFull')),
+              h('button', { type: 'button', className: 'dm-embed-btn', onClick: () => closeEmbeddedSession({ userDismissed: true }) }, t('embed.close')),
+            ),
+          ),
+          h('div', { ref: slotRef, className: 'dm-embed-frame-slot' }),
+        );
+      }
+
+      ctx.effect(() => ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: EMBED_PANEL_KEY }, EmbeddedSessionPanel)));
+      ctx.effect(() => () => {
+        for (const key of [...iframePool.keys()]) destroyPoolEntry(key);
+        const layer = document.getElementById('__dm_embed_keepalive_layer__');
+        if (layer) layer.remove();
+      });
+
+      const hs = ensureHs();
+      if (hs.embedIdleTtlMs === undefined) hs.embedIdleTtlMs = DEFAULT_EMBED_IDLE_TTL_MS;
+      hs.openEmbeddedSession = openEmbeddedSession;
+      hs.closeEmbeddedSession = closeEmbeddedSession;
+      hs.getEmbeddedSession = () => (embedState.current ? { ...embedState.current } : null);
+      hs.getKeepAliveFrames = () => [...iframePool.values()].map((e) => ({
+        targetKey: e.targetKey,
+        lastSessionId: e.lastSessionId,
+        loaded: e.loaded,
+        active: Boolean(embedState.current && embedState.current.targetKey === e.targetKey && activeSlotEl),
+        idleMs: e.hiddenAt ? Math.max(0, Date.now() - e.hiddenAt) : 0,
+        ttlMs: getEmbedIdleTtlMs(),
+      }));
+      hs.tryTakeOverLockedSession = tryTakeOverLockedSession;
+
+      // Cross-frame API: allow same-origin panels (such as A2A workbench) to open any
+      // cross-device or cross-profile session inside the right pane without switching host.
+      const onMessage = (event) => {
+        if (event.origin !== window.location.origin) return;
+        const data = event.data;
+        if (data && data.type === 'dreammate:open-embedded-session' && typeof data.targetKey === 'string' && data.targetKey) {
+          openEmbeddedSession({
+            targetKey: data.targetKey,
+            sessionId: typeof data.sessionId === 'string' ? data.sessionId : '',
+            deviceLabel: typeof data.deviceLabel === 'string' ? data.deviceLabel : undefined,
+            profileLabel: typeof data.profileLabel === 'string' ? data.profileLabel : undefined,
+          });
+        }
+      };
+      window.addEventListener('message', onMessage);
+      ctx.effect(() => () => window.removeEventListener('message', onMessage));
+
+      // Deep-link support: `?dmTarget=<targetKey>&dmSession=<sessionId>`.
+      try {
+        const params = new URLSearchParams(window.location.search);
+        const dlTarget = params.get('dmTarget');
+        const dlSession = params.get('dmSession') || '';
+        if (dlTarget) {
+          setTimeout(() => openEmbeddedSession({ targetKey: dlTarget, sessionId: dlSession }), 0);
+        }
+      } catch { /* ignore */ }
+
+      // Watch active session changes in the outer sidebar:
+      // 1) Selecting another local session dismisses the embedded panel cleanly.
+      // 2) Selecting a session owned by another local profile (or already selected on reload)
+      //    auto-embeds that profile in the right pane.
+      // DSH 0.3 exposes the active selection store on `uiWorkspace.selection` (`{ sessionId }`);
+      // keep `sessions.active` as a fallback for older hosts.
+      let lastWatchedSessionId = '';
+      const handleSessionSelection = (rawSelection) => {
+        const nextId = extractSessionId(rawSelection);
+        if (!nextId || nextId === lastWatchedSessionId) return;
+        lastWatchedSessionId = nextId;
+        if (embedState.dismissedSessionId && embedState.dismissedSessionId !== nextId) {
+          embedState.dismissedSessionId = '';
+        }
+        if (embedState.current && embedState.current.sessionId !== nextId) {
+          closeEmbeddedSession({ restoreConversation: false });
+        }
+        void tryTakeOverLockedSession(nextId);
+      };
+
+      const watchSelectionStore = (scopeCtx, store) => {
+        if (!store || typeof store.subscribe !== 'function') return;
+        const initial = store.getSnapshot?.();
+        if (initial) handleSessionSelection(initial);
+        const unsub = store.subscribe(() => {
+          handleSessionSelection(store.getSnapshot?.());
+        });
+        scopeCtx.effect(() => () => { try { unsub?.(); } catch { /* ignore */ } });
+      };
+
+      const watchWorkspace = (scopeCtx) => {
+        const uiWorkspace = readServiceSafe(scopeCtx, 'uiWorkspace');
+        watchSelectionStore(scopeCtx, uiWorkspace?.selection);
+      };
+
+      const watchSessions = (scopeCtx) => {
+        const sessions = readServiceSafe(scopeCtx, 'sessions');
+        watchSelectionStore(scopeCtx, sessions?.active);
+      };
+
+      if (typeof ctx.inject === 'function') {
+        ctx.inject(['uiWorkspace'], watchWorkspace);
+        ctx.inject(['sessions'], watchSessions);
+      } else {
+        if (readServiceSafe(ctx, 'uiWorkspace')) watchWorkspace(ctx);
+        if (readServiceSafe(ctx, 'sessions')) watchSessions(ctx);
+      }
+
+      // Passive error observer for native (non-ACP) session contention or cross-profile
+      // preset mismatches (e.g. `resume failed for session "orchestrator-...": RemoteError:
+      // Unknown agent preset: dsh-superagent-router`). Tracks `lastMatchedErrSession` so
+      // closing the embed overlay does not immediately bounce back onto the same error.
+      const lockOrResumeRe = /(?:session\s+"([A-Za-z0-9][A-Za-z0-9._-]{0,127})"\s+is already owned by an active write handle|resume failed for session\s+"([A-Za-z0-9][A-Za-z0-9._-]{0,127})")/i;
+      const unknownPresetRe = /Unknown agent preset:\s*([A-Za-z0-9._-]+)/i;
+      if (typeof MutationObserver === 'function' && document.body) {
+        let lastMatchedErrSession = '';
+        let scanTimer = null;
+        const scanForOwnerTakeover = () => {
+          scanTimer = null;
+          if (embedState.current) return;
+          const text = document.body?.innerText || '';
+          const match = lockOrResumeRe.exec(text);
+          const sid = match ? (match[1] || match[2]) : '';
+          if (!sid) {
+            lastMatchedErrSession = '';
+            return;
+          }
+          if (sid === lastMatchedErrSession) return;
+          lastMatchedErrSession = sid;
+          const presetMatch = unknownPresetRe.exec(text);
+          void tryTakeOverLockedSession(sid, {
+            force: true,
+            fresh: true,
+            ...(presetMatch ? { preset: presetMatch[1] } : {}),
+          });
+        };
+        const observer = new MutationObserver(() => {
+          if (!scanTimer) scanTimer = setTimeout(scanForOwnerTakeover, 180);
+        });
+        observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+        // Run once on mount in case the error is already visible after reload.
+        scanTimer = setTimeout(scanForOwnerTakeover, 0);
+        ctx.effect(() => () => {
+          if (scanTimer) clearTimeout(scanTimer);
+          observer.disconnect();
+        });
+      }
+    }
+
     // The footer switcher is the only way back from a remote Host, so it must not
     // depend on anything the remote Host provides. `remote` is absent whenever the
     // active Host lacks api-remotes (or its api-gateway failed to load), and
@@ -730,14 +1436,16 @@ window.__ModuleLoader__.load({
 
     async function apply(ctx) {
       ctx.effect(() => ctx.locale.register(HOST_SWITCHER_NS, { zh, en }));
-      if (window.location.protocol === 'http:' || window.location.protocol === 'https:') {
+      const t = ctx.locale.bind(HOST_SWITCHER_NS);
+      if ((window.location.protocol === 'http:' || window.location.protocol === 'https:') && !window.__DSH_EMBED_MODE__) {
         ctx.effect(() => ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({
           name: 'sidebar.footer.action',
           id: 'dreammate-host-switcher',
           locale: HOST_SWITCHER_NS,
-          inject: () => ({ t: ctx.locale.bind(HOST_SWITCHER_NS) }),
+          inject: () => ({ t }),
         }, HostSwitcherFooter)));
       }
+      mountEmbeddedSessionController(ctx, t);
 
       // Row-config panels do need the remote RPC, which may activate after this
       // bundle. Declaring `remote` on a child plugin lets the loader wait for it

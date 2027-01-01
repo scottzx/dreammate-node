@@ -13,7 +13,8 @@ const SUBPATH_ADAPTERS = [
   { subpath: './yima-shared-loopback', file: 'yima-shared-loopback.mjs' },
   { subpath: './host-switcher', file: 'src/host-switcher.js', source: 'src/host-switcher.js' },
 ];
-const PATCH_MODULES = [...SUBPATH_ADAPTERS.map(item => item.file), 'client.js'];
+const EXTRA_EMBED_FILES = ['src/session-lock-owner.js'];
+const PATCH_MODULES = [...SUBPATH_ADAPTERS.map(item => item.file), ...EXTRA_EMBED_FILES, 'client.js'];
 const DISPLAY_FILES = ['locale/zh.json', 'locale/en.json', 'host-switcher-icon.svg'];
 const DOC_FILES = ['cordis.patch.yml', 'README.md', 'LICENSE'];
 
@@ -48,6 +49,11 @@ export function embedDsh(root = dirname(fileURLToPath(new URL('../package.json',
     const target = join(destination, file);
     mkdirSync(dirname(target), { recursive: true });
     cpSync(join(pluginRoot, source ?? file), target);
+  }
+  for (const file of EXTRA_EMBED_FILES) {
+    const target = join(destination, file);
+    mkdirSync(dirname(target), { recursive: true });
+    cpSync(join(pluginRoot, file), target);
   }
   cpSync(join(pluginRoot, 'client.js'), join(destination, 'client.js'));
   for (const name of DISPLAY_FILES) {
