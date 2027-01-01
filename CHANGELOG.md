@@ -16,6 +16,7 @@
 - Add `dreammate-node host list|add|remove|local` to manage the Host Switcher device list without hand-editing the DSH profile patch. It edits only the `dreammate-host-switcher` row's `devices:` block in `$DSH_HOME/profiles/<profile>/cordis.patch.yml` (default `desk`, `--file` for an explicit path) and relies on DSH's config hot reload, so a new device shows up without a restart.
 - Add `dreammate-node host discover`: gather candidate hosts from the tailnet (`tailscale status --json`) and the dreammate node address book (gateway `GET /nodes`, then `~/.1agents/nodes.json`), probe each IPv4 on `--ports` (default 3088,3080) for the DSH web 401 fingerprint, and mark candidates with `dshPorts` / `suggestedUrl` / `configured`. `--add` adds the unconfigured candidates with a DSH port in one go.
 - Add `dreammate-node host import --file FILE` for bulk device import: JSON array, `{devices:[…]}` or a `discover` output (`{candidates:[…]}`); existing ids are skipped unless `--replace`.
+- (Merged from `skill-manager-l1-resolve-verify`, 2026-12-06) Extend the `dreammate.skills.v1` gateway contract with optional catalog metadata (`origin`, `entry`, `directory_name`, `files_count`, `total_bytes`, `project_id`) and `scope` / `project_id` filtering; add loopback-only `POST /skills/verify` and read-only `POST /skills/resolve` proxy routes; preserve new skill summary fields through catalog validation and expose the same filters through `dreammate_search_skills`; keep `resolve` / `verify` out of the top-level MCP tool surface.
 
 ## 0.25.0 — 2026-12-05
 

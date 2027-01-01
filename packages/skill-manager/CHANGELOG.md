@@ -2,6 +2,15 @@
 
 本文件只记录 `@1agents/skill-manager` 的版本，与 DreamMate Node 独立维护。
 
+## 0.4.0 — 2026-12-06
+
+- 为 catalog 增加 `origin`、`entry`、`directory_name`、`files_count`、`total_bytes`、`project_id` 元数据，并支持 `scope` / `project_id` 过滤；来源配置 v1 格式保持不变。
+- `read` 资源清单增加单文件 `sha256`，复用现有包哈希结果，不新增内容存储。
+- 新增只读 `resolve`：按精确 revision、来源优先级、项目归属与 scope 确定性解析技能；同名同优先级返回 `ambiguous`，不调用 embedding。
+- 新增 loopback-only 只读 `verify`：读取项目 skill lock、复制标记与磁盘状态，报告 `ok/modified/missing/foreign/unmanaged/revision_changed/source_unavailable`；支持 shallow 与 deep 校验。
+- 新增 `dreammate-skills resolve` / `verify` CLI，Node 增加 `POST /skills/resolve`、`POST /skills/verify` 与 catalog 过滤参数；不新增顶层 MCP 工具。
+- 抽出共享包哈希与复制标记读取模块，确保 copy 与 verify 使用同一套本地摘要规则。
+
 ## 0.3.0 — 2026-11-30
 
 - 新增独立复制子模块 `copySkillToWorkspace`（`src/copy.ts`），支持将本机或远端节点上指定 `revision` 的完整 Skill 包（指南、文本与二进制资源）一键原子复制到调用方工作目录 `<cwd>/.agents/skills/<name>/`，并写入 `.dreammate-skill-copy.json` 实现幂等检查、未修改副本升级与本地修改/符号链接保护。

@@ -53,6 +53,7 @@
     "scripts/local-embeddings/*.py",
     "scripts/local-embeddings/requirements.txt",
     "docs/local-embeddings.md",
+    "docs/skill-manager-l1-contract.md",
     "docs/tool-search-evaluation.md",
     "docs/custom-mcp.md",
     "docs/device-info.md",

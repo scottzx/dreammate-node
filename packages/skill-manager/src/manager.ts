@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { discoverSkillDirectories, PROJECT_SKILL_ROOTS, type SkillDiscoveryOptions, type SkillDirectoryDiscovery } from './discovery.js';
+import { hashLocalSkillDirectory, isValidSkillDirectoryName, readCopyMarker } from './package-files.js';
 
 export class SkillSourceError extends Error {
   constructor(readonly status: number, message: string) {
@@ -49,6 +50,98 @@ export interface SkillSummary {
   project_root?: string;
   /** SKILL.md frontmatter 的 tags（已清洗：trim、去重、1..64 字符、最多 16 个）。 */
   tags?: string[];
+  origin?: SkillSourceOrigin;
+  entry?: string;
+  directory_name?: string;
+  files_count?: number;
+  total_bytes?: number;
+  project_id?: string;
+}
+
+export interface SkillResolveRequirement {
+  name?: string;
+  skill_id?: string;
+  revision?: string;
+  source_id?: string;
+}
+
+export interface SkillResolveInput {
+  requirements: SkillResolveRequirement[];
+  project_id?: string;
+  policy?: 'pinned' | 'prefer_project';
+}
+
+export interface SkillResolvedAlternative {
+  id: string;
+  source_id: string;
+  name: string;
+  revision: string;
+  scope?: SkillSourceScope;
+  origin?: SkillSourceOrigin;
+  project_id?: string;
+}
+
+export interface SkillResolvedSkill extends SkillSummary {
+  directory_name: string;
+  reason: 'exact_id' | 'revision_pin' | 'project_precedence' | 'manual_precedence' | 'scope_precedence' | 'deterministic';
+  alternatives: SkillResolvedAlternative[];
+}
+
+export interface SkillUnresolvedRequirement {
+  requirement: SkillResolveRequirement;
+  reason: 'not_found' | 'ambiguous' | 'revision_mismatch';
+  candidates: SkillResolvedAlternative[];
+}
+
+export interface SkillResolveResult {
+  resolved: SkillResolvedSkill[];
+  unresolved: SkillUnresolvedRequirement[];
+  diagnostics: { source_id: string; error: string }[];
+}
+
+export interface SkillLockEntry {
+  name: string;
+  directory_name: string;
+  revision: string;
+  node?: string;
+  source_id?: string;
+  origin?: SkillSourceOrigin;
+  scope?: SkillSourceScope;
+  entry?: string;
+  files_count?: number;
+  total_bytes?: number;
+  local_sha256?: string;
+  pinned?: boolean;
+}
+
+export interface SkillLock {
+  version: 1;
+  protocol?: 'dreammate.skills.v1';
+  project_id?: string;
+  manifest_digest?: string;
+  generated_at?: string;
+  generator?: string;
+  skills: SkillLockEntry[];
+}
+
+export type SkillVerifyState = 'ok' | 'modified' | 'missing' | 'foreign' | 'unmanaged' | 'revision_changed' | 'source_unavailable';
+
+export interface SkillVerifyItem {
+  name: string;
+  directory_name: string;
+  expected_revision?: string;
+  actual_revision?: string;
+  local_sha256?: string;
+  state: SkillVerifyState;
+  files_missing?: string[];
+  files_extra?: string[];
+}
+
+export interface SkillVerifyResult {
+  status: 'ok' | 'drift' | 'error';
+  items: SkillVerifyItem[];
+  summary: { ok: number; drift: number; missing: number; foreign: number; unmanaged: number };
+  diagnostics: { source_id: string; error: string }[];
 }
 
 export interface SkillSourceStatus {
@@ -79,12 +172,15 @@ export interface SkillReadResult {
   resource: string;
   content: string;
   encoding: 'utf8' | 'base64';
-  resources: { path: string; bytes: number }[];
+  resources: { path: string; bytes: number; sha256: string }[];
   compatibility?: string;
   scope?: SkillSourceScope;
   visibilityScope?: SkillVisibilityScope;
   project_root?: string;
   tags?: string[];
+  origin?: SkillSourceOrigin;
+  entry?: string;
+  project_id?: string;
 }
 
 interface SourceConfig {
@@ -116,6 +212,8 @@ const MAX_SOURCE_BYTES = 128 * 1024 * 1024;
 const MAX_FRONTMATTER_BYTES = 256 * 1024;
 const MAX_TAGS = 16;
 const MAX_TAG_LENGTH = 64;
+const MAX_VERIFY_DEEP_SKILLS = 16;
+const MAX_VERIFY_DEEP_BYTES = 32 * 1024 * 1024;
 
 function object(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -125,6 +223,33 @@ function failure(message: string, status = 400): never { throw new SkillSourceEr
 
 function expandedDirectory(value: string): string {
   return path.resolve(value === '~' ? os.homedir() : value.startsWith('~/') ? path.join(os.homedir(), value.slice(2)) : value);
+}
+
+/** Stable, opaque workspace identity shared with workspace provisioners. */
+export function projectIdOf(directory: string): string {
+  const real = fs.realpathSync(directory);
+  return createHash('sha256').update(real).digest('hex').slice(0, 20);
+}
+
+function projectRootForSource(source: SourceConfig): string | undefined {
+  if (source.project_root) return source.project_root;
+  if (source.project) return source.project;
+  if (source.scope !== 'project' || !source.dir) return undefined;
+  const directory = path.resolve(source.dir);
+  const roots = [...PROJECT_SKILL_ROOTS].sort((left, right) =>
+    right.split('/').length - left.split('/').length || Buffer.compare(Buffer.from(right), Buffer.from(left)));
+  for (const root of roots) {
+    const suffix = path.normalize(root);
+    if (directory === suffix || directory.endsWith(`${path.sep}${suffix}`)) {
+      return directory.slice(0, directory.length - suffix.length).replace(/[\\/]+$/, '') || path.parse(directory).root;
+    }
+  }
+  return undefined;
+}
+
+function projectIdForSource(source: SourceConfig): string | undefined {
+  const root = projectRootForSource(source);
+  return root ? projectIdOf(root) : undefined;
 }
 
 function configOf(input: unknown, stored = false): SourceConfig {
@@ -225,6 +350,102 @@ function safeError(error: unknown): string {
   if (object(error) && error.code === 'ENOENT') return 'Skill source or resource is missing';
   if (object(error) && ['EACCES', 'EPERM'].includes(String(error.code))) return 'Skill source or resource cannot be read';
   return 'Skill source could not be scanned';
+}
+
+function skillAlternative(skill: SkillSummary): SkillResolvedAlternative {
+  return { id: skill.id, source_id: skill.source_id, name: skill.name, revision: skill.revision,
+    ...(skill.scope ? { scope: skill.scope } : {}), ...(skill.origin ? { origin: skill.origin } : {}),
+    ...(skill.project_id ? { project_id: skill.project_id } : {}) };
+}
+
+function scopeRank(scope: SkillSourceScope | undefined): number {
+  return scope === 'project' ? 0 : scope === 'user' ? 1 : scope === 'system' ? 2 : 3;
+}
+
+function validateResolveInput(input: unknown): SkillResolveInput {
+  if (!object(input)) failure('resolve requires an object');
+  if (Object.keys(input).some(key => !['requirements', 'project_id', 'policy'].includes(key))) failure('Unknown resolve field');
+  if (!Array.isArray(input.requirements) || input.requirements.length < 1 || input.requirements.length > 64) {
+    failure('resolve.requirements must contain 1–64 entries');
+  }
+  const requirements: SkillResolveRequirement[] = input.requirements.map((raw, index) => {
+    if (!object(raw) || Object.keys(raw).some(key => !['name', 'skill_id', 'revision', 'source_id'].includes(key))) {
+      failure(`Invalid resolve requirement at index ${index}`);
+    }
+    const name = raw.name;
+    const skillId = raw.skill_id;
+    if ((typeof name !== 'string' || !name.trim() || name.length > 128) && (typeof skillId !== 'string' || !skillId.trim() || skillId.length > 256)) {
+      failure(`resolve requirement ${index} needs a name or skill_id`);
+    }
+    if (name !== undefined && (typeof name !== 'string' || !name.trim() || name.length > 128 || name.includes('\0'))) failure('Invalid skill name');
+    if (skillId !== undefined && (typeof skillId !== 'string' || !skillId.trim() || skillId.length > 256 || skillId.includes('\0'))) failure('Invalid skill_id');
+    if (raw.revision !== undefined && (typeof raw.revision !== 'string' || !/^[a-fA-F0-9]{64}$/.test(raw.revision))) failure('Invalid skill revision');
+    if (raw.source_id !== undefined && (typeof raw.source_id !== 'string' || !/^skills-[A-Za-z0-9_-]{1,64}$/.test(raw.source_id))) failure('Invalid skill source_id');
+    return { ...(typeof name === 'string' ? { name: name.trim() } : {}), ...(typeof skillId === 'string' ? { skill_id: skillId.trim() } : {}),
+      ...(typeof raw.revision === 'string' ? { revision: raw.revision.toLowerCase() } : {}),
+      ...(typeof raw.source_id === 'string' ? { source_id: raw.source_id } : {}) };
+  });
+  if (input.project_id !== undefined && (typeof input.project_id !== 'string' || !/^[a-f0-9]{20}$/.test(input.project_id))) failure('Invalid project_id');
+  if (input.policy !== undefined && input.policy !== 'pinned' && input.policy !== 'prefer_project') failure('Invalid resolve policy');
+  if (input.policy === 'pinned' && requirements.some(item => !item.revision)) failure('pinned policy requires a revision for every requirement');
+  return { requirements, ...(typeof input.project_id === 'string' ? { project_id: input.project_id } : {}),
+    ...(input.policy === 'pinned' || input.policy === 'prefer_project' ? { policy: input.policy } : {}) };
+}
+
+function validateLock(input: unknown): SkillLock | undefined {
+  if (input === undefined) return undefined;
+  if (!object(input) || input.version !== 1 || !Array.isArray(input.skills) || input.skills.length > 64) failure('Invalid skill lock');
+  if (input.protocol !== undefined && input.protocol !== 'dreammate.skills.v1') failure('Unsupported skill lock protocol');
+  if (input.project_id !== undefined && (typeof input.project_id !== 'string' || !/^[a-f0-9]{20}$/.test(input.project_id))) failure('Invalid lock project_id');
+  if (input.manifest_digest !== undefined && (typeof input.manifest_digest !== 'string' || !/^[a-f0-9]{64}$/.test(input.manifest_digest))) failure('Invalid lock manifest_digest');
+  if (input.generated_at !== undefined && (typeof input.generated_at !== 'string' || !Number.isFinite(Date.parse(input.generated_at)))) failure('Invalid lock generated_at');
+  if (input.generator !== undefined && (typeof input.generator !== 'string' || !input.generator.trim() || input.generator.length > 256)) failure('Invalid lock generator');
+  const skills = input.skills.map((raw, index): SkillLockEntry => {
+    if (!object(raw) || typeof raw.name !== 'string' || !raw.name.trim() || raw.name.length > 128
+      || typeof raw.directory_name !== 'string' || !isValidSkillDirectoryName(raw.directory_name)
+      || typeof raw.revision !== 'string' || !/^[a-f0-9]{64}$/.test(raw.revision)) failure(`Invalid skill lock entry at index ${index}`);
+    if (raw.local_sha256 !== undefined && (typeof raw.local_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(raw.local_sha256))) failure('Invalid lock local_sha256');
+    if (raw.source_id !== undefined && (typeof raw.source_id !== 'string' || !/^skills-[A-Za-z0-9_-]{1,64}$/.test(raw.source_id))) failure('Invalid lock source_id');
+    if (raw.node !== undefined && (typeof raw.node !== 'string' || !raw.node.trim() || raw.node.length > 512 || raw.node.includes('\0'))) failure('Invalid lock node');
+    if (raw.entry !== undefined && (typeof raw.entry !== 'string' || !raw.entry || raw.entry.length > 1024)) failure('Invalid lock entry');
+    return { name: raw.name, directory_name: raw.directory_name, revision: raw.revision,
+      ...(typeof raw.node === 'string' ? { node: raw.node } : {}), ...(typeof raw.source_id === 'string' ? { source_id: raw.source_id } : {}),
+      ...(raw.origin === 'manual' || raw.origin === 'shared' || raw.origin === 'session-reader' ? { origin: raw.origin } : {}),
+      ...(raw.scope === 'project' || raw.scope === 'user' || raw.scope === 'system' ? { scope: raw.scope } : {}),
+      ...(typeof raw.entry === 'string' ? { entry: raw.entry } : {}),
+      ...(typeof raw.files_count === 'number' && Number.isSafeInteger(raw.files_count) && raw.files_count >= 0 ? { files_count: raw.files_count } : {}),
+      ...(typeof raw.total_bytes === 'number' && Number.isSafeInteger(raw.total_bytes) && raw.total_bytes >= 0 ? { total_bytes: raw.total_bytes } : {}),
+      ...(typeof raw.local_sha256 === 'string' ? { local_sha256: raw.local_sha256 } : {}),
+      ...(typeof raw.pinned === 'boolean' ? { pinned: raw.pinned } : {}) };
+  });
+  return { version: 1, ...(input.protocol === 'dreammate.skills.v1' ? { protocol: input.protocol } : {}),
+    ...(typeof input.project_id === 'string' ? { project_id: input.project_id } : {}),
+    ...(typeof input.manifest_digest === 'string' ? { manifest_digest: input.manifest_digest } : {}),
+    ...(typeof input.generated_at === 'string' ? { generated_at: input.generated_at } : {}),
+    ...(typeof input.generator === 'string' ? { generator: input.generator } : {}), skills };
+}
+
+function verifyCwd(raw: unknown): string {
+  if (typeof raw !== 'string' || !raw.trim() || raw.length > 4096 || raw.includes('\0')) failure('verify.cwd must be a non-empty path');
+  const value = raw.trim();
+  if (value.startsWith('~') && value !== '~' && !value.startsWith('~/')) failure('verify.cwd only supports ~ or ~/ paths');
+  const expanded = value === '~' ? os.homedir() : value.startsWith('~/') ? path.join(os.homedir(), value.slice(2)) : value;
+  if (!path.isAbsolute(expanded)) failure('verify.cwd must be absolute or start with ~/');
+  const resolved = path.resolve(expanded);
+  let stat: fs.Stats;
+  try { stat = fs.statSync(resolved); } catch { failure('verify.cwd does not exist or cannot be read'); }
+  if (!stat.isDirectory()) failure('verify.cwd is not a directory');
+  return fs.realpathSync(resolved);
+}
+
+function workspaceSkillNames(cwd: string): string[] {
+  const root = path.join(cwd, '.agents', 'skills');
+  try {
+    return fs.readdirSync(root, { withFileTypes: true }).filter(entry => !entry.name.startsWith('.')).map(entry => entry.name).sort(comparePaths);
+  } catch (error) {
+    if (object(error) && error.code === 'ENOENT') return [];
+    throw error;
+  }
 }
 
 /** Only these top-level scalar fields are needed; nested metadata is deliberately ignored. */
@@ -372,7 +593,7 @@ function readBounded(file: string): Buffer {
   } finally { fs.closeSync(fd); }
 }
 
-function packageAt(directory: string, source: SourceConfig, identity: string, budget?: { bytes: number; entries: number }): LocatedSkill | undefined {
+function packageAt(directory: string, source: SourceConfig, identity: string, projectId: string | undefined, budget?: { bytes: number; entries: number }): LocatedSkill | undefined {
   const root = fs.realpathSync(directory);
   const files: FileEntry[] = [];
   let bytes = 0;
@@ -430,7 +651,9 @@ function packageAt(directory: string, source: SourceConfig, identity: string, bu
   return {
     summary: { id, source_id: source.id, name, description, revision: hash.digest('hex'),
       ...(compatibility ? { compatibility } : {}), ...(source.scope ? { scope: source.scope } : {}),
-      visibilityScope, ...(projectRoot ? { project_root: projectRoot } : {}), ...(tags ? { tags } : {}) },
+      visibilityScope, ...(projectRoot ? { project_root: projectRoot } : {}), ...(tags ? { tags } : {}),
+      origin: source.origin, entry, directory_name: path.basename(root), files_count: files.length, total_bytes: bytes,
+      ...(projectId ? { project_id: projectId } : {}) },
     directory: root, entry, files,
   };
 }
@@ -472,6 +695,7 @@ function scanSource(source: SourceConfig): ScanResult {
     }
     visited.clear();
     const budget = { bytes: 0, entries: 0 };
+    const projectId = projectIdForSource(source);
     const walk = (directory: string, identity: string, depth: number): void => {
       const real = fs.realpathSync(directory);
       if (!inside(anchor, real)) failure('Skill directory leaves its source');
@@ -498,7 +722,7 @@ function scanSource(source: SourceConfig): ScanResult {
           }
         }
         if (skills.length >= MAX_SKILLS) failure('Skill source exceeds the skill count limit');
-        try { const skill = packageAt(real, source, identity || '.', budget); if (skill) skills.push(skill); }
+        try { const skill = packageAt(real, source, identity || '.', projectId, budget); if (skill) skills.push(skill); }
         catch (error) { errors.add(safeError(error)); }
         return;
       }
@@ -810,7 +1034,7 @@ export class SkillSourceManager {
     this.#projectPending = false;
   }
 
-  #catalog(id?: string): SkillCatalog {
+  #catalog(id?: string, filter?: { scope?: SkillSourceScope; project_id?: string }): SkillCatalog {
     this.#reloadIfChanged();
     const result: SkillCatalog = { skills: [], diagnostics: [...this.#discoveryDiagnostics] };
     if (this.#loadError) result.diagnostics.push({ source_id: 'configuration', error: this.#loadError });
@@ -822,6 +1046,8 @@ export class SkillSourceManager {
       for (const skill of scan.skills) {
         if (source.origin !== 'manual' && publishedDirectories.has(skill.directory)) continue;
         publishedDirectories.add(skill.directory);
+        if (filter?.scope && skill.summary.scope !== filter.scope) continue;
+        if (filter?.project_id && skill.summary.project_id !== filter.project_id) continue;
         if (!id || source.id === id) result.skills.push(skill.summary);
       }
       if (scan.error && (!id || source.id === id)) result.diagnostics.push({ source_id: source.id, error: scan.error });
@@ -830,7 +1056,170 @@ export class SkillSourceManager {
     return result;
   }
 
-  async catalog(): Promise<SkillCatalog> { return this.#catalog(); }
+  async catalog(filter?: { scope?: SkillSourceScope; project_id?: string }): Promise<SkillCatalog> { return this.#catalog(undefined, filter); }
+
+  async resolve(input: unknown): Promise<SkillResolveResult> {
+    const parsed = validateResolveInput(input);
+    const catalog = await this.catalog();
+    const resolved: SkillResolvedSkill[] = [];
+    const unresolved: SkillUnresolvedRequirement[] = [];
+    const priority = (skill: SkillSummary): number[] => [
+      skill.origin === 'manual' ? 0 : 1,
+      parsed.project_id && skill.project_id === parsed.project_id ? 0 : 1,
+      scopeRank(skill.scope),
+    ];
+    const samePriority = (left: SkillSummary, right: SkillSummary): boolean =>
+      priority(left).every((value, index) => value === priority(right)[index]);
+    for (const requirement of parsed.requirements) {
+      let candidates = catalog.skills.filter(skill => {
+        if (requirement.skill_id && skill.id !== requirement.skill_id) return false;
+        if (requirement.name && skill.name !== requirement.name) return false;
+        if (requirement.source_id && skill.source_id !== requirement.source_id) return false;
+        if (requirement.revision && skill.revision !== requirement.revision) return false;
+        return true;
+      });
+      if (!candidates.length) {
+        const withoutRevision = requirement.revision
+          ? catalog.skills.filter(skill => (!requirement.skill_id || skill.id === requirement.skill_id)
+            && (!requirement.name || skill.name === requirement.name)
+            && (!requirement.source_id || skill.source_id === requirement.source_id))
+          : [];
+        unresolved.push({ requirement, reason: withoutRevision.length ? 'revision_mismatch' : 'not_found',
+          candidates: withoutRevision.slice(0, 20).map(skillAlternative) });
+        continue;
+      }
+      candidates = [...candidates].sort((left, right) => {
+        const leftPriority = priority(left), rightPriority = priority(right);
+        for (let index = 0; index < leftPriority.length; index++) {
+          const delta = leftPriority[index]! - rightPriority[index]!;
+          if (delta) return delta;
+        }
+        return comparePaths(left.source_id, right.source_id) || comparePaths(left.id, right.id);
+      });
+      const chosen = candidates[0]!;
+      if (candidates.length > 1 && samePriority(chosen, candidates[1]!)) {
+        unresolved.push({ requirement, reason: 'ambiguous', candidates: candidates.slice(0, 20).map(skillAlternative) });
+        continue;
+      }
+      const reason: SkillResolvedSkill['reason'] = requirement.skill_id ? 'exact_id'
+        : requirement.revision ? 'revision_pin'
+          : parsed.project_id && chosen.project_id === parsed.project_id && candidates.some(item => item.project_id !== parsed.project_id) ? 'project_precedence'
+            : chosen.origin === 'manual' && candidates.some(item => item.origin !== 'manual') ? 'manual_precedence'
+              : candidates.some(item => scopeRank(item.scope) !== scopeRank(chosen.scope)) ? 'scope_precedence' : 'deterministic';
+      resolved.push({ ...chosen, directory_name: chosen.directory_name ?? chosen.name, reason,
+        alternatives: candidates.filter(item => item.id !== chosen.id).slice(0, 20).map(skillAlternative) });
+    }
+    return { resolved, unresolved, diagnostics: catalog.diagnostics };
+  }
+
+  async verify(input: unknown): Promise<SkillVerifyResult> {
+    if (!object(input) || Object.keys(input).some(key => !['cwd', 'lock', 'deep'].includes(key))) failure('Invalid verify input');
+    const cwd = verifyCwd(input.cwd);
+    const lock = validateLock(input.lock);
+    if (input.deep !== undefined && typeof input.deep !== 'boolean') failure('verify.deep must be a boolean');
+    const deep = input.deep === true;
+    const catalog = deep ? await this.catalog() : { skills: [], diagnostics: [] };
+    const items: SkillVerifyItem[] = [];
+    const diagnostics: SkillCatalog['diagnostics'] = [];
+    const root = path.join(cwd, '.agents', 'skills');
+    const expectedNames = new Set(lock?.skills.map(entry => entry.directory_name) ?? []);
+    const entries: Array<{ name: string; directory_name: string; revision?: string; local_sha256?: string; source_id?: string }> =
+      lock?.skills ?? workspaceSkillNames(cwd).map(name => ({ name, directory_name: name }));
+    if (lock && new Set(lock.skills.map(entry => entry.directory_name)).size !== lock.skills.length) failure('Skill lock contains duplicate directory_name entries');
+    if (deep) {
+      if (entries.length > MAX_VERIFY_DEEP_SKILLS) failure(`Deep verification supports at most ${MAX_VERIFY_DEEP_SKILLS} skills`);
+      const declaredBytes = lock?.skills.reduce((sum, entry) => sum + (entry.total_bytes ?? 0), 0) ?? 0;
+      if (declaredBytes > MAX_VERIFY_DEEP_BYTES) failure('Deep verification exceeds the 32 MiB declared-size budget');
+    }
+    const deepScans = new Map<string, ScanResult>();
+    for (const entry of entries) {
+      const target = path.join(root, entry.directory_name);
+      let stat: fs.Stats | undefined;
+      try { stat = fs.lstatSync(target); } catch (error) { if (!object(error) || error.code !== 'ENOENT') throw error; }
+      if (!stat) { items.push({ name: entry.name, directory_name: entry.directory_name, ...(entry.revision ? { expected_revision: entry.revision } : {}), state: 'missing' }); continue; }
+      if (!stat.isDirectory() || stat.isSymbolicLink()) {
+        items.push({ name: entry.name, directory_name: entry.directory_name, ...(entry.revision ? { expected_revision: entry.revision } : {}), state: 'foreign' });
+        continue;
+      }
+      const marker = readCopyMarker(target);
+      const local = hashLocalSkillDirectory(target);
+      if (!marker) {
+        items.push({ name: entry.name, directory_name: entry.directory_name, ...(entry.revision ? { expected_revision: entry.revision } : {}), state: 'unmanaged' });
+        continue;
+      }
+      const actualRevision = marker.revision;
+      if (entry.revision && marker.revision !== entry.revision) {
+        items.push({ name: entry.name, directory_name: entry.directory_name, expected_revision: entry.revision, actual_revision: actualRevision,
+          ...(local ? { local_sha256: local.digest } : {}), state: 'revision_changed' });
+        continue;
+      }
+      if (entry.local_sha256 && marker.local_sha256 !== entry.local_sha256) {
+        items.push({ name: entry.name, directory_name: entry.directory_name, ...(entry.revision ? { expected_revision: entry.revision } : {}),
+          actual_revision: actualRevision, ...(local ? { local_sha256: local.digest } : {}), state: 'modified' });
+        continue;
+      }
+      if (!local || local.digest !== marker.local_sha256) {
+        items.push({ name: entry.name, directory_name: entry.directory_name, ...(entry.revision ? { expected_revision: entry.revision } : {}),
+          actual_revision: actualRevision, ...(local ? { local_sha256: local.digest } : {}), state: local ? 'modified' : 'foreign' });
+        continue;
+      }
+      if (deep && entry.revision) {
+        const sources = catalog.skills.filter(skill => skill.name === entry.name && skill.revision === entry.revision
+          && (!entry.source_id || skill.source_id === entry.source_id));
+        if (sources.length !== 1) {
+          items.push({ name: entry.name, directory_name: entry.directory_name, expected_revision: entry.revision,
+            actual_revision: actualRevision, local_sha256: local.digest, state: 'source_unavailable' });
+          continue;
+        }
+        const sourceId = sources[0]!.source_id;
+        let scan = deepScans.get(sourceId);
+        if (!scan) {
+          const source = [...this.#sources.values()].find(item => item.id === sourceId);
+          if (!source) {
+            items.push({ name: entry.name, directory_name: entry.directory_name, expected_revision: entry.revision,
+              actual_revision: actualRevision, local_sha256: local.digest, state: 'source_unavailable' });
+            continue;
+          }
+          scan = scanSource(source);
+          deepScans.set(sourceId, scan);
+          if (scan.error) diagnostics.push({ source_id: sourceId, error: scan.error });
+        }
+        const sourceSkill = scan.skills.find(skill => skill.summary.id === sources[0]!.id);
+        if (!sourceSkill) {
+          items.push({ name: entry.name, directory_name: entry.directory_name, expected_revision: entry.revision,
+            actual_revision: actualRevision, local_sha256: local.digest, state: 'source_unavailable' });
+          continue;
+        }
+        const expected = new Map(sourceSkill.files.map(file => [file.path, file.digest!]));
+        const actual = local.file_digests;
+        const filesMissing = [...expected.keys()].filter(file => !(file in actual)).sort(comparePaths);
+        const filesExtra = Object.keys(actual).filter(file => !expected.has(file)).sort(comparePaths);
+        const changed = [...expected].some(([file, digest]) => file in actual && actual[file] !== digest);
+        items.push({ name: entry.name, directory_name: entry.directory_name, expected_revision: entry.revision,
+          actual_revision: actualRevision, local_sha256: local.digest,
+          state: filesMissing.length || filesExtra.length || changed ? 'modified' : 'ok',
+          ...(filesMissing.length ? { files_missing: filesMissing } : {}), ...(filesExtra.length ? { files_extra: filesExtra } : {}) });
+        continue;
+      }
+      items.push({ name: entry.name, directory_name: entry.directory_name, ...(entry.revision ? { expected_revision: entry.revision } : {}),
+        actual_revision: actualRevision, local_sha256: local.digest, state: 'ok' });
+    }
+    if (lock) {
+      for (const name of workspaceSkillNames(cwd)) {
+        if (expectedNames.has(name)) continue;
+        items.push({ name, directory_name: name, state: 'foreign' });
+      }
+    }
+    const summary = { ok: 0, drift: 0, missing: 0, foreign: 0, unmanaged: 0 };
+    for (const item of items) {
+      if (item.state === 'ok') summary.ok++;
+      else if (item.state === 'missing') summary.missing++;
+      else if (item.state === 'foreign') summary.foreign++;
+      else if (item.state === 'unmanaged') summary.unmanaged++;
+      else summary.drift++;
+    }
+    return { status: items.some(item => item.state !== 'ok') ? 'drift' : 'ok', items, summary, diagnostics };
+  }
 
   async read(id: string, revision: string, resource?: string): Promise<SkillReadResult> {
     this.#reloadIfChanged();
@@ -851,7 +1240,7 @@ export class SkillSourceManager {
       if (!inside(skill.directory, real) || fs.lstatSync(file.absolute).isSymbolicLink()) failure('Skill resource leaves its package directory');
       const buffer = readBounded(real);
       if (createHash('sha256').update(buffer).digest('hex') !== file.digest) failure('Skill resource changed while reading; refresh the catalog', 409);
-      const after = packageAt(skill.directory, source, '.');
+      const after = packageAt(skill.directory, source, '.', projectIdForSource(source));
       if (!after || after.summary.revision !== revision) failure('Skill revision changed while reading; refresh the catalog', 409);
       let encoding: SkillReadResult['encoding'] = 'utf8';
       let content: string;
@@ -861,7 +1250,7 @@ export class SkillSourceManager {
       } catch { encoding = 'base64'; content = buffer.toString('base64'); }
       const { description: _description, ...summary } = skill.summary;
       return { ...summary, resource: selected, content, encoding,
-        resources: skill.files.map(item => ({ path: item.path, bytes: item.bytes })) };
+        resources: skill.files.map(item => ({ path: item.path, bytes: item.bytes, sha256: item.digest! })) };
     } catch (error) {
       if (error instanceof SkillSourceError) throw error;
       failure(safeError(error), 503);

@@ -25,6 +25,17 @@ test('skill search ranks independent summaries, preserves node/revision, and fil
   assert.deepEqual((scoped.results as DiscoveredSkill[]).map(card => card.id), [cad.id]);
 });
 
+test('skill search filters project scope and opaque project identity', async () => {
+  const projectCad = { ...cad, scope: 'project' as const, project_id: 'a'.repeat(20) };
+  const userVisual = { ...visual, scope: 'user' as const, project_id: 'b'.repeat(20) };
+  const byScope = await searchSkills([projectCad, userVisual], { query: 'Three.js', scope: 'project' }, { embeddingProviders: [] });
+  assert.deepEqual((byScope.results as DiscoveredSkill[]).map(card => card.id), [projectCad.id]);
+  const byProject = await searchSkills([projectCad, userVisual], { query: 'Three.js', project_id: 'a'.repeat(20) }, { embeddingProviders: [] });
+  assert.deepEqual((byProject.results as DiscoveredSkill[]).map(card => card.id), [projectCad.id]);
+  await assert.rejects(searchSkills([projectCad], { query: 'Three.js', scope: 'unknown' }, { embeddingProviders: [] }), /scope/);
+  await assert.rejects(searchSkills([projectCad], { query: 'Three.js', project_id: 'bad' }, { embeddingProviders: [] }), /project_id/);
+});
+
 test('skill search shares semantic ranking for cross-language tasks and falls back when model fails', async () => {
   let unavailable = false;
   const documentBatches: string[][] = [];

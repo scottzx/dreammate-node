@@ -152,6 +152,7 @@ test('one-shot skill commands reject unsupported flags and invalid read versions
       ['search-skills'], ['search-skills', '--query', ' '], ['search-skills', '--query', 'x', '--source', '../source'],
       ['search-skills', '--query', 'x', '--revision', revision], ['search-skills', '--query', 'x', '--resource', 'SKILL.md'],
       ['search-skills', '--query', 'x', '--service', 'tesla'], ['search-skills', '--query', 'x', '--limit', '21'],
+      ['search-skills', '--query', 'x', '--scope', 'unknown'], ['search-skills', '--query', 'x', '--project-id', 'bad'],
       ['read-skill', '--skill', 'skills-tesla:visual'], ['read-skill', '--revision', revision],
       ['read-skill', '--skill', 'skills-tesla:visual', '--revision', 'old-version'],
       ['read-skill', '--skill', 'skills-tesla:visual', '--revision', revision, '--source', 'skills-tesla'],
@@ -170,7 +171,7 @@ test('one-shot skill commands reject unsupported flags and invalid read versions
 test('one-shot skill search defaults to network discovery and passes source filters and budgets', async () => {
   const requests: string[] = [];
   const skill = { id: 'skills-tesla:visual', source_id: 'skills-tesla', name: 'threejs-visual-iteration',
-    description: 'Improve Three.js visual materials and rendering', revision };
+    description: 'Improve Three.js visual materials and rendering', revision, scope: 'project', project_id: 'a'.repeat(20) };
   await gateway((req, res) => {
     requests.push(req.url!);
     if (req.url === '/nodes') res.end(JSON.stringify({ node: 'remote', nodes: [
@@ -182,6 +183,7 @@ test('one-shot skill search defaults to network discovery and passes source filt
     else { res.statusCode = 404; res.end('{}'); }
   }, async url => {
     const result = await cli(['search-skills', '--query', ' visual ', '--source', 'skills-tesla',
+      '--scope', 'project', '--project-id', 'a'.repeat(20),
       '--limit', '1', '--offset', '0', '--max-chars', '1500'], url, 'cli');
     assert.equal(result.code, 0, result.stdout);
     const data = JSON.parse(result.stdout).structuredContent;

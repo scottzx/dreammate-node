@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { SkillSourceError, SkillSourceManager } from '../src/index.js';
 
@@ -176,6 +177,9 @@ test('reads text and binary on demand with a resource manifest, never runs a scr
   assert.equal(image.encoding, 'base64');
   assert.deepEqual(Buffer.from(image.content, 'base64'), binary);
   assert.deepEqual(image.resources.map(item => item.path), ['SKILL.md', 'assets/image.png', 'assets/z.txt', 'assets/é.txt', 'scripts/danger.sh']);
+  for (const resource of image.resources) assert.match(resource.sha256, /^[a-f0-9]{64}$/);
+  assert.equal(image.resources.find(resource => resource.path === 'assets/image.png')!.sha256,
+    createHash('sha256').update(binary).digest('hex'));
   assert.ok(!fs.existsSync(path.join(dir, 'EXECUTED')));
   await assert.rejects(manager.read(item.id, ''), status(400));
   await assert.rejects(manager.read(item.id, item.revision, 'missing.txt'), status(404));

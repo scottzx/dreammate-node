@@ -65,7 +65,7 @@ async function fixture(t: TestContext, host = '127.0.0.1') {
   const published = await post(base, '/skills/sources', { name: 'project', project });
   assert.equal(published.status, 201);
   assert.equal((await published.json() as { skill_count: number }).skill_count, 1);
-  return { project, skillDirectory, base, registry, agent };
+  return { project, skillDirectory, base, registry, agent, provider };
 }
 
 async function search(base: string, args: Record<string, unknown> = {}) {
@@ -108,6 +108,49 @@ test('project skills: a registered provider supplies summaries and the complete 
   }, options(base)));
   assert.equal(reference.content, '# Detailed guide\nKeep CAD dimensions and source evidence.\n');
   assert.equal(JSON.stringify(reference).includes(project), false);
+});
+
+test('project skills: Node resolves deterministic identities and verifies a copied workspace lock', { timeout: 20000 }, async t => {
+  const { base, project, provider } = await fixture(t);
+  const catalog = await (await fetch(`${base}/skills?limit=200`)).json() as { node: string; skills: Array<{ id: string; name: string; revision: string }> };
+  const skill = catalog.skills[0]!;
+  const resolved = await fetch(`${base}/skills/resolve`, { method: 'POST',
+    headers: { 'content-type': 'application/json', 'accept-encoding': 'gzip' },
+    body: JSON.stringify({ requirements: [{ name: skill.name, revision: skill.revision }], policy: 'pinned' }) });
+  assert.equal(resolved.headers.get('content-encoding'), 'gzip');
+  if (resolved.status !== 200) assert.fail(`resolve failed: ${resolved.status} ${await resolved.text()}`);
+  assert.equal(resolved.status, 200);
+  const resolution = await resolved.json() as { resolved: Array<{ id: string; revision: string; node: string; description?: string }>; unresolved: unknown[] };
+  assert.equal(resolution.unresolved.length, 0);
+  assert.equal(resolution.resolved[0]!.id, skill.id);
+  assert.equal(resolution.resolved[0]!.node, catalog.node);
+  assert.equal(resolution.resolved[0]!.description, undefined);
+
+  const otherSource = path.join(project, 'other-skills');
+  await fs.mkdir(otherSource, { recursive: true });
+  await fs.writeFile(path.join(otherSource, 'SKILL.md'), markdown('cad-scene', 'Other same-name skill'));
+  assert.equal((await post(base, '/skills/sources', { name: 'other', dir: otherSource })).status, 201);
+  const ambiguous = await post(base, '/skills/resolve', { requirements: [{ name: 'cad-scene' }] });
+  assert.equal(ambiguous.status, 200);
+  const ambiguity = await ambiguous.json() as { unresolved: Array<{ reason: string; candidates: Array<{ node: string }> }> };
+  assert.equal(ambiguity.unresolved[0]!.reason, 'ambiguous');
+  assert.ok(ambiguity.unresolved[0]!.candidates.every(candidate => candidate.node === catalog.node));
+
+  const workspace = await fs.mkdtemp(path.join(os.tmpdir(), 'dreammate-skill-lock-'));
+  t.after(() => fs.rm(workspace, { recursive: true, force: true }));
+  const providerBase = `http://127.0.0.1:${provider.descriptor.port}`;
+  const copiedResponse = await fetch(`${providerBase}/invoke`, { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ method: 'copy', params: { skill_id: skill.id, revision: skill.revision, cwd: workspace } }) });
+  assert.equal(copiedResponse.status, 200);
+  const copied = await copiedResponse.json() as { directory_name: string; revision: string; local_sha256: string };
+  const lock = { version: 1, protocol: 'dreammate.skills.v1', skills: [{ name: skill.name,
+    directory_name: copied.directory_name, revision: copied.revision, local_sha256: copied.local_sha256 }] };
+  const verified = await post(base, '/skills/verify', { cwd: workspace, lock });
+  assert.equal(verified.status, 200);
+  const verification = await verified.json() as { status: string; items: Array<{ state: string }> };
+  assert.equal(verification.status, 'ok');
+  assert.equal(verification.items[0]!.state, 'ok');
+  assert.equal(MCP_TOOLS.some(tool => tool.name === 'dreammate_resolve_skill' || tool.name === 'dreammate_verify_skill'), false);
 });
 
 test('project skills: both guide and script changes invalidate old revisions before resources can be mixed', { timeout: 20000 }, async t => {
@@ -262,6 +305,7 @@ test('project skills: non-loopback clients can read published catalogs but canno
     ['/skills/sources/skills-project', 'DELETE'], ['/skills/sources/skills-project/refresh', 'POST'],
     ['/skills/sources/refresh', 'POST'],
     ['/skills/sources/discover', 'POST'],
+    ['/skills/verify', 'POST'],
   ]) {
     const response = await fetch(`${remote}${route}`, { method, ...(method === 'POST' ? { body: '{}' } : {}) });
     assert.equal(response.status, 403, `${method} ${route}`);
@@ -273,10 +317,13 @@ test('project skills: non-loopback clients can read published catalogs but canno
   assert.equal(catalog.skills.length, 1);
   assert.equal(JSON.stringify(catalog).includes(project), false);
   const card = catalog.skills[0];
+  const remoteResolved = await post(remote, '/skills/resolve', { requirements: [{ name: card.name, revision: card.revision }], policy: 'pinned' });
+  assert.equal(remoteResolved.status, 200);
+  assert.equal((await remoteResolved.json() as { resolved: Array<{ revision: string }> }).resolved[0]!.revision, card.revision);
   const loaded = await fetch(`${remote}/skills/${encodeURIComponent(card.id)}?revision=${card.revision}`);
   assert.equal(loaded.status, 200);
   assert.equal((await loaded.json() as { content: string }).content, markdown('cad-scene'));
-  for (const method of ['copy', 'sources', 'add_source', 'remove_source', 'refresh_sources', 'discover_sources']) {
+  for (const method of ['copy', 'verify', 'sources', 'add_source', 'remove_source', 'refresh_sources', 'discover_sources']) {
     for (const [route, payload] of [
       ['/services/dreammate-skill-manager/invoke', { method, params: {} }],
       [`/capabilities/${method}/invoke`, { params: {} }],

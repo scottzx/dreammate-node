@@ -24,6 +24,12 @@ function summaries(data: Page, node: string): (SkillSummary & { node: string })[
       || typeof skill.description !== 'string' || !skill.description || skill.description.length > 4096
       || typeof skill.revision !== 'string' || !/^[a-f0-9]{64}$/.test(skill.revision)
       || (skill.scope !== undefined && !['user', 'system', 'project'].includes(String(skill.scope)))
+      || (skill.origin !== undefined && !['manual', 'shared', 'session-reader'].includes(String(skill.origin)))
+      || (skill.entry !== undefined && (typeof skill.entry !== 'string' || !skill.entry || skill.entry.length > 1024))
+      || (skill.directory_name !== undefined && (typeof skill.directory_name !== 'string' || !skill.directory_name || skill.directory_name.length > 128))
+      || (skill.files_count !== undefined && (!Number.isSafeInteger(skill.files_count) || (skill.files_count as number) < 0))
+      || (skill.total_bytes !== undefined && (!Number.isSafeInteger(skill.total_bytes) || (skill.total_bytes as number) < 0))
+      || (skill.project_id !== undefined && (typeof skill.project_id !== 'string' || !/^[a-f0-9]{20}$/.test(skill.project_id)))
       || (skill.compatibility !== undefined && (typeof skill.compatibility !== 'string' || skill.compatibility.length > 1024))
       || (skill.visibilityScope !== undefined
         && (typeof skill.visibilityScope !== 'string' || !['project', 'shared', 'global'].includes(skill.visibilityScope)))
@@ -36,6 +42,12 @@ function summaries(data: Page, node: string): (SkillSummary & { node: string })[
     return { id: skill.id, source_id: skill.source_id, name: skill.name, description: skill.description,
       revision: skill.revision, node,
       ...(skill.scope !== undefined ? { scope: skill.scope as SkillSummary['scope'] } : {}),
+      ...(skill.origin !== undefined ? { origin: skill.origin as SkillSummary['origin'] } : {}),
+      ...(typeof skill.entry === 'string' ? { entry: skill.entry } : {}),
+      ...(typeof skill.directory_name === 'string' ? { directory_name: skill.directory_name } : {}),
+      ...(typeof skill.files_count === 'number' ? { files_count: skill.files_count } : {}),
+      ...(typeof skill.total_bytes === 'number' ? { total_bytes: skill.total_bytes } : {}),
+      ...(typeof skill.project_id === 'string' ? { project_id: skill.project_id } : {}),
       ...(typeof skill.compatibility === 'string' ? { compatibility: skill.compatibility } : {}),
       ...(skill.visibilityScope !== undefined ? { visibilityScope: skill.visibilityScope as SkillSummary['visibilityScope'] } : {}),
       ...(typeof skill.project_root === 'string' ? { project_root: skill.project_root } : {}),
