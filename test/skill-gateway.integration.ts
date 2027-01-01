@@ -68,6 +68,10 @@ async function fixture(t: TestContext, host = '127.0.0.1') {
   return { project, skillDirectory, base, registry, agent, provider };
 }
 
+function withoutProjectRoot(value: unknown): string {
+  return JSON.stringify(value, (key, entry) => key === 'project_root' ? undefined : entry);
+}
+
 async function search(base: string, args: Record<string, unknown> = {}) {
   const response = await callDreammateTool('dreammate_search_skills', { query: 'CAD drawings', node: base, ...args }, options(base));
   assert.equal(response.isError, undefined, JSON.stringify(dataOf(response)));
@@ -93,7 +97,8 @@ test('project skills: a registered provider supplies summaries and the complete 
   assert.equal(card.source_id, 'skills-project');
   assert.equal(card.node, base, 'an explicit gateway URL must remain routable in the result');
   assert.match(card.revision, /^[a-f0-9]{64}$/);
-  assert.equal(JSON.stringify(found).includes(project), false);
+  assert.equal(card.project_root, await fs.realpath(project));
+  assert.equal(withoutProjectRoot(found).includes(project), false);
   assert.doesNotMatch(JSON.stringify(found), /PRIVATE_BODY_ONLY|"content"|"resources"/);
   const read = dataOf(await callDreammateTool('dreammate_read_skill', {
     node: card.node, skill_id: card.id, revision: card.revision,
@@ -107,7 +112,8 @@ test('project skills: a registered provider supplies summaries and the complete 
     node: card.node, skill_id: card.id, revision: card.revision, resource: 'references/guide.md',
   }, options(base)));
   assert.equal(reference.content, '# Detailed guide\nKeep CAD dimensions and source evidence.\n');
-  assert.equal(JSON.stringify(reference).includes(project), false);
+  assert.equal(reference.project_root, await fs.realpath(project));
+  assert.equal(withoutProjectRoot(reference).includes(project), false);
 });
 
 test('project skills: Node resolves deterministic identities and verifies a copied workspace lock', { timeout: 20000 }, async t => {
@@ -264,7 +270,8 @@ test('project skills: malformed package diagnostics mark otherwise successful di
   assert.equal(found.results[0].name, 'cad-scene');
   assert.equal(found.partial, true);
   assert.equal(found.scans[0].diagnostics_count, 1);
-  assert.equal(JSON.stringify(found).includes(project), false);
+  assert.equal(found.results[0].project_root, await fs.realpath(project));
+  assert.equal(withoutProjectRoot(found).includes(project), false);
 });
 
 test('project skills: invalid MCP inputs fail before any network request and invalid HTTP catalog pages return 400', { timeout: 20000 }, async t => {
@@ -315,7 +322,8 @@ test('project skills: non-loopback clients can read published catalogs but canno
   assert.equal(response.status, 200);
   const catalog = await response.json() as Record<string, any>;
   assert.equal(catalog.skills.length, 1);
-  assert.equal(JSON.stringify(catalog).includes(project), false);
+  assert.equal(catalog.skills[0].project_root, await fs.realpath(project));
+  assert.equal(withoutProjectRoot(catalog).includes(project), false);
   const card = catalog.skills[0];
   const remoteResolved = await post(remote, '/skills/resolve', { requirements: [{ name: card.name, revision: card.revision }], policy: 'pinned' });
   assert.equal(remoteResolved.status, 200);
@@ -324,14 +332,15 @@ test('project skills: non-loopback clients can read published catalogs but canno
   assert.equal(loaded.status, 200);
   assert.equal((await loaded.json() as { content: string }).content, markdown('cad-scene'));
   for (const method of ['copy', 'verify', 'sources', 'add_source', 'remove_source', 'refresh_sources', 'discover_sources']) {
-    for (const [route, payload] of [
-      ['/services/dreammate-skill-manager/invoke', { method, params: {} }],
-      [`/capabilities/${method}/invoke`, { params: {} }],
-      ['/capabilities/catalog/invoke', { method, params: {} }],
-      ['/services/dreammate-skill-manager/invoke', { method: 'catalog', capability: method, params: {} }],
+    for (const [route, payload, expectedStatus] of [
+      ['/services/dreammate-skill-manager/invoke', { method, params: {} }, 403],
+      [`/capabilities/${method}/invoke`, { params: {} }, 403],
+      // Phase B-1 locks URL capability over body.method, so this never reaches the loopback-only method.
+      ['/capabilities/catalog/invoke', { method, params: {} }, 400],
+      ['/services/dreammate-skill-manager/invoke', { method: 'catalog', capability: method, params: {} }, 403],
     ] as const) {
       const bypass = await post(remote, route, payload);
-      assert.equal(bypass.status, 403, `${route} ${JSON.stringify(payload)}`);
+      assert.equal(bypass.status, expectedStatus, `${route} ${JSON.stringify(payload)}`);
       assert.equal(JSON.stringify(await bypass.json()).includes(project), false);
     }
   }
