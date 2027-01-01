@@ -37,6 +37,8 @@ export const CLI_USAGE = `dreammate-node cli — 执行一次，输出 JSON 后�
   --keyword TEXT            nodes/services 关键词
   --query TEXT              search/search-skills 必填的非空任务描述，最多 2000 字符
   --source ID               search-skills 来源过滤（skills- 加来源名称）
+  --scope user|system|project  search-skills 范围过滤
+  --project-id ID           search-skills 项目过滤（20 位十六进制项目 ID）
   --skill ID --revision HASH read-skill 必填技能 ID 和检索返回的 SHA256 内容版本
   --resource PATH           read-skill 可选包内相对文件路径；省略读取主指南
   --kind TYPE               search/services 类型
@@ -59,7 +61,7 @@ stdout 为完整 MCP 结果 JSON（保留 content、structuredContent、isError�
 const COMMANDS: Record<string, { tool: string; flags: string[]; required?: string[] }> = {
   nodes: { tool: 'dreammate_list_nodes', flags: ['keyword', 'all'] },
   search: { tool: 'dreammate_search_tools', flags: ['query', 'node', 'service', 'kind', 'include-disabled', 'limit', 'offset', 'max-chars'], required: ['query'] },
-  'search-skills': { tool: 'dreammate_search_skills', flags: ['query', 'node', 'source', 'limit', 'offset', 'max-chars'], required: ['query'] },
+  'search-skills': { tool: 'dreammate_search_skills', flags: ['query', 'node', 'source', 'scope', 'project-id', 'limit', 'offset', 'max-chars'], required: ['query'] },
   'read-skill': { tool: 'dreammate_read_skill', flags: ['node', 'skill', 'revision', 'resource'], required: ['skill', 'revision'] },
   services: { tool: 'dreammate_list_services', flags: ['node', 'keyword', 'kind', 'include-disabled', 'limit', 'offset', 'max-chars'] },
   inspect: { tool: 'dreammate_inspect', flags: ['node', 'service', 'method', 'skill', 'limit', 'offset', 'max-chars'], required: ['service'] },
@@ -159,6 +161,14 @@ export async function runCli(argv: string[]): Promise<number> {
     if (values.source !== undefined) {
       if (!/^skills-[A-Za-z0-9_-]{1,64}$/.test(values.source)) throw new Error('--source 必须是有效的 Skill 来源 ID');
       args.source_id = values.source;
+    }
+    if (values.scope !== undefined) {
+      if (!['user', 'system', 'project'].includes(values.scope)) throw new Error('--scope 必须是 user、system 或 project');
+      args.scope = values.scope;
+    }
+    if (values['project-id'] !== undefined) {
+      if (!/^[a-f0-9]{20}$/.test(values['project-id'])) throw new Error('--project-id 必须是 20 位十六进制项目 ID');
+      args.project_id = values['project-id'];
     }
     if (command === 'read-skill') {
       if (!values.skill?.trim() || values.skill.length > 256 || values.skill.includes('\0')) throw new Error('--skill 必须是有效的非空技能 ID（最多 256 字符）');

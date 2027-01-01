@@ -17,6 +17,15 @@ async function fixture(t: TestContext, handler: (req: IncomingMessage, res: Serv
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 }
 
+test('catalog validation preserves optional L1 metadata without leaking paths', async t => {
+  const enriched = { ...skill('alpha'), scope: 'project', origin: 'shared', entry: 'SKILL.md',
+    directory_name: 'alpha', files_count: 2, total_bytes: 123, project_id: 'a'.repeat(20) };
+  const base = await fixture(t, (_req, res) => send(res, { skills: [enriched], has_more: false, next_offset: null }));
+  const result = await scanSkillCatalog(base, 'fixture');
+  assert.equal(result.scan.status, 'ok');
+  assert.deepEqual(result.skills[0], { ...enriched, node: 'fixture' });
+});
+
 test('catalog pages have independent deadlines instead of sharing one page budget', async t => {
   const base = await fixture(t, (req, res) => {
     const offset = Number(new URL(req.url!, 'http://local').searchParams.get('offset'));

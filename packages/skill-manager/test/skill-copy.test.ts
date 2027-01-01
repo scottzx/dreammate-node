@@ -62,12 +62,14 @@ test('copy submodule copies local skills via SkillSourceManager and enforces mod
     manager,
   });
   assert.equal(copied.status, 'copied');
+  assert.equal(copied.local_sha256, card1.revision);
   assert.equal(copied.target_dir, path.join(callerPwd, '.agents', 'skills', 'cad-scene'));
   assert.deepEqual(copied.files, ['SKILL.md', 'assets/thumb.bin', 'references/guide.md']);
   assert.deepEqual(await fs.readFile(path.join(copied.target_dir, 'assets', 'thumb.bin')), binaryAsset);
   const marker = JSON.parse(await fs.readFile(path.join(copied.target_dir, SKILL_COPY_MARKER), 'utf8')) as Record<string, unknown>;
   assert.equal(marker.revision, card1.revision);
   assert.equal(marker.local_sha256, card1.revision);
+  assert.equal(copied.local_sha256, marker.local_sha256);
 
   // Re-scanning copied workspace must yield identical revision (.dreammate-skill-copy.json ignored)
   const verifier = new SkillSourceManager({ storagePath: false, autoDiscover: false });

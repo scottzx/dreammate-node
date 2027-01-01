@@ -357,7 +357,11 @@ export interface DiscoveredSkill extends SkillSummary { node: string }
 /** Share lexical/embedding ranking with tools, while preserving independent skill identities. */
 export async function searchSkills(skills: readonly DiscoveredSkill[], args: Record<string, unknown>, options: ToolSearchOptions = {}): Promise<Record<string, unknown>> {
   args = { ...args, limit: args.limit ?? 15, max_chars: args.max_chars ?? 12000 };
-  const selected = skills.filter(skill => !args.source_id || skill.source_id === args.source_id);
+  if (args.scope !== undefined && !['user', 'system', 'project'].includes(String(args.scope))) throw new Error('scope 必须是 user、system 或 project');
+  if (args.project_id !== undefined && (typeof args.project_id !== 'string' || !/^[a-f0-9]{20}$/.test(args.project_id))) throw new Error('project_id 必须是 20 位十六进制字符串');
+  const selected = skills.filter(skill => (!args.source_id || skill.source_id === args.source_id)
+    && (!args.scope || skill.scope === args.scope)
+    && (!args.project_id || skill.project_id === args.project_id));
   const byKey = new Map(selected.map(skill => [JSON.stringify([skill.node, skill.id]), skill]));
   // These internal cards are ranking inputs only; no synthetic methods are registered or exposed.
   const index: IndexedCard[] = [...byKey.values()].map<IndexedCard>(skill => ({

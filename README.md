@@ -391,6 +391,7 @@ dreammate-node skills remove skills-sample-project
 ```sh
 dreammate-node cli search-skills --agent http://GATEWAY:36908 --query '改进三维场景的灯光和材质'
 dreammate-node cli search-skills --agent http://GATEWAY:36908 --query 'CAD 提取' --source skills-sample-skills
+dreammate-node cli search-skills --agent http://GATEWAY:36908 --query 'CAD 提取' --scope project --project-id PROJECT_ID
 dreammate-node cli read-skill --agent http://GATEWAY:36908 --node DEVICE --skill SKILL_ID --revision HASH
 dreammate-node cli read-skill --agent http://GATEWAY:36908 --node DEVICE --skill SKILL_ID --revision HASH --resource references/stages.md
 ```
@@ -402,14 +403,20 @@ dreammate-node cli read-skill --agent http://GATEWAY:36908 --node DEVICE --skill
 语义检索默认共享 5 秒模型预算，超时仍返回关键词结果。CPU 模型响应较慢时可显式设置
 `DREAMMATE_EMBEDDING_TIMEOUT_MS=15000`，并让 CLI 的 `--timeout-ms` 覆盖节点发现及模型预算。
 
-正文加载后可直接供当前会话使用。返回的资源清单只含相对路径与文件大小，配套资源按需读取，
+正文加载后可直接供当前会话使用。返回的资源清单包含相对路径、文件大小与单文件 `sha256`，配套资源按需读取，
 二进制以 base64 返回。整个发布包的内容哈希作为 `revision`，脚本或文档变化时旧版本读取
 返回 HTTP 409 / `SKILL_REVISION_CHANGED`，需要重新搜索并读取。读取不执行脚本；设备软件、
 图纸及运行依赖属于实际执行节点，远程读取指南不等于具备在客户端运行脚本的环境。
 `revision` 是 Skill Manager 计算的整包版本令牌；业务工件合同里的 `skill.sha256` 若另有计算规范，仍按其规范生成，二者不直接互换。
 
+L1 装配可使用只读 `resolve` 确定性选择 `name + revision`，再用 `copy` 复制到工作区；装配方生成
+`.agents/skills.lock.json`，通过 `verify` 检查缺失、修改、外来目录和版本漂移。`resolve` 可网络调用，
+`verify` 仅限 loopback。`catalog` 与搜索支持 `scope`、`project_id` 过滤；`project_id` 为项目真实路径的
+SHA-256 前 20 位，不暴露绝对路径。完整集成边界与 lock 示例见 [Skill Manager L1 集成契约](docs/skill-manager-l1-contract.md)。
+
 MCP 对应 `dreammate_search_skills` → `dreammate_read_skill`。HTTP 为分页
-`GET /skills?limit=100&offset=0`、`GET /skills/:id?revision=HASH&resource=PATH`；
+`GET /skills?limit=100&offset=0&scope=project&project_id=...`、`GET /skills/:id?revision=HASH&resource=PATH`、
+`POST /skills/resolve`、`POST /skills/verify`（loopback-only）；
 来源管理为仅 loopback 的 `GET|POST /skills/sources`、`DELETE /skills/sources/:id`、
 `POST /skills/sources/discover`、`POST /skills/sources/:id/refresh`（或 `/skills/sources/refresh` 刷新全部）。
 这些路径是 Node 的协议适配层，只代理已报备且声明

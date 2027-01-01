@@ -4,14 +4,25 @@ import { isIP } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { SkillSourceError, type SkillReadResult, type SkillSourceManager } from './manager.js';
+import {
+  SKILL_COPY_MARKER,
+  SKILL_COPY_OWNER,
+  MAX_PACKAGE_FILES,
+  MAX_FILE_BYTES,
+  MAX_PACKAGE_BYTES,
+  comparePaths,
+  computeFilesDigest,
+  hashLocalSkillDirectory,
+  isValidSkillDirectoryName,
+  readCopyMarker as readMarker,
+  type CopyMarker,
+  type FetchedFile,
+} from './package-files.js';
 
-export const SKILL_COPY_MARKER = '.dreammate-skill-copy.json';
-export const SKILL_COPY_OWNER = '@1agents/skill-manager';
+export { SKILL_COPY_MARKER, SKILL_COPY_OWNER, isValidSkillDirectoryName } from './package-files.js';
+export type { CopyMarker } from './package-files.js';
 
 const DEFAULT_NODE_AGENT_PORT = 36908;
-const MAX_PACKAGE_FILES = 2_000;
-const MAX_FILE_BYTES = 8 * 1024 * 1024;
-const MAX_PACKAGE_BYTES = 32 * 1024 * 1024;
 const DEFAULT_CONCURRENCY = 4;
 
 export interface CopySkillOptions {
@@ -36,6 +47,7 @@ export interface CopySkillResult {
   name: string;
   directory_name: string;
   revision: string;
+  local_sha256: string;
   node: string;
   origin_gateway?: string;
   cwd: string;
@@ -68,34 +80,12 @@ interface ResourceEntry {
   bytes: number;
 }
 
-interface FetchedFile {
-  path: string;
-  buffer: Buffer;
-}
-
-interface CopyMarker {
-  owner: string;
-  version: number;
-  skill_id: string;
-  source_id: string;
-  skill_name: string;
-  node: string;
-  origin_gateway?: string;
-  revision: string;
-  local_sha256: string;
-  copied_at: string;
-}
-
 interface NetworkNodeRecord {
   node_id?: unknown;
   name?: unknown;
   dnsName?: unknown;
   ipv4?: unknown;
   is_self?: unknown;
-}
-
-function comparePaths(left: string, right: string): number {
-  return Buffer.compare(Buffer.from(left, 'utf8'), Buffer.from(right, 'utf8'));
 }
 
 function inside(root: string, target: string): boolean {
@@ -108,12 +98,6 @@ export function isValidSkillResourcePath(resource: string): boolean {
     && !resource.startsWith('/') && !resource.includes('\\') && !resource.includes('\0')
     && !/^[A-Za-z]:/.test(resource)
     && resource.split('/').every(part => Boolean(part) && part !== '.' && part !== '..' && !part.startsWith('.'));
-}
-
-export function isValidSkillDirectoryName(name: string): boolean {
-  return Boolean(name) && name.length <= 128 && name.trim() === name
-    && name !== '.' && name !== '..' && !name.startsWith('.')
-    && !/[\\/\0:*?"<>|]/.test(name);
 }
 
 export function deriveSkillDirectoryName(skillName: string, skillId: string): string {
@@ -164,62 +148,6 @@ function lstatOrUndefined(target: string): fs.Stats | undefined {
     if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return undefined;
     throw error;
   }
-}
-
-function computeFilesDigest(files: readonly FetchedFile[]): string {
-  const hash = createHash('sha256');
-  const sorted = [...files].sort((a, b) => comparePaths(a.path, b.path));
-  for (const file of sorted) {
-    hash.update(`${file.path}\0${file.buffer.length}\0`).update(file.buffer);
-  }
-  return hash.digest('hex');
-}
-
-function hashLocalSkillDirectory(directory: string): { digest: string; files: string[]; totalBytes: number } | undefined {
-  const files: FetchedFile[] = [];
-  let totalBytes = 0;
-  const walk = (current: string, relative: string): boolean => {
-    const entries = fs.readdirSync(current, { withFileTypes: true }).sort((a, b) => comparePaths(a.name, b.name));
-    for (const entry of entries) {
-      if (entry.name.startsWith('.')) continue;
-      if (entry.isSymbolicLink()) return false;
-      const full = path.join(current, entry.name);
-      const rel = relative ? `${relative}/${entry.name}` : entry.name;
-      if (entry.isDirectory()) {
-        if (!walk(full, rel)) return false;
-      } else if (entry.isFile()) {
-        const buffer = fs.readFileSync(full);
-        if (buffer.length > MAX_FILE_BYTES) return false;
-        totalBytes += buffer.length;
-        if (totalBytes > MAX_PACKAGE_BYTES || files.length >= MAX_PACKAGE_FILES) return false;
-        files.push({ path: rel, buffer });
-      } else {
-        return false;
-      }
-    }
-    return true;
-  };
-  if (!walk(directory, '')) return undefined;
-  return {
-    digest: computeFilesDigest(files),
-    files: files.map(f => f.path).sort(comparePaths),
-    totalBytes,
-  };
-}
-
-function readMarker(directory: string): CopyMarker | undefined {
-  const markerPath = path.join(directory, SKILL_COPY_MARKER);
-  const stat = lstatOrUndefined(markerPath);
-  if (!stat || !stat.isFile() || stat.isSymbolicLink()) return undefined;
-  try {
-    const parsed = JSON.parse(fs.readFileSync(markerPath, 'utf8')) as Partial<CopyMarker>;
-    if (parsed && parsed.owner === SKILL_COPY_OWNER && parsed.version === 1
-      && typeof parsed.skill_id === 'string' && typeof parsed.revision === 'string'
-      && typeof parsed.local_sha256 === 'string') {
-      return parsed as CopyMarker;
-    }
-  } catch { /* Corrupted marker is treated as unmanaged. */ }
-  return undefined;
 }
 
 function decodeResourceContent(content: string, encoding: string): Buffer {
@@ -498,6 +426,7 @@ export async function copySkillToWorkspace(options: CopySkillOptions): Promise<C
           name: skillName,
           directory_name: directoryName,
           revision: normalizedRevision,
+          local_sha256: marker.local_sha256,
           node: target.nodeLabel,
           ...(originGateway ? { origin_gateway: originGateway } : {}),
           cwd: resolvedCwd,
@@ -635,6 +564,7 @@ export async function copySkillToWorkspace(options: CopySkillOptions): Promise<C
     name: skillName,
     directory_name: directoryName,
     revision: normalizedRevision,
+    local_sha256: localSha256,
     node: target.nodeLabel,
     ...(originGateway ? { origin_gateway: originGateway } : {}),
     cwd: resolvedCwd,

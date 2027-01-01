@@ -25,7 +25,8 @@ export { parseMcpSourceConfig, parseMcpSharing, type McpSourceConfig, type McpSh
 export { loadPrivateMcpSources, type PrivateMcpSources } from './mcp-client-sources.js';
 export { ToolNameError, ToolNameIndex, type ToolIdentity, type NamedTool } from './mcp-tool-names.js';
 export { CatalogError, detectCatalogAdapters, type CatalogAdapter, type CatalogCall, type CatalogTool } from './mcp-catalogs.js';
-export type { SkillSummary } from './skill-sources.js';
+export type { SkillSummary, SkillSourceOrigin, SkillSourceScope, SkillResolveRequirement, SkillResolveParams,
+  SkillLockEntry, SkillLock } from './skill-sources.js';
 export { rediscover, type RediscoverOptions } from './rediscover.js';
 export {
   reportToAgent,

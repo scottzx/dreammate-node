@@ -32,7 +32,7 @@ dreammate-skills uninstall
 
 Node 与 Manager 各自管理进程。卸载守护进程保留来源配置和技能原件。没有受支持的系统托管环境时，使用前台 `serve` 或已有进程管理器。
 
-报备包含 `metadata.skill_provider.protocol = "dreammate.skills.v1"`，声明 `catalog`、`read`、`copy`、`sources`、`add_source`、`remove_source`、`refresh_sources`、`discover_sources` 方法。`copy` 与管理来源的方法列入 `metadata.local_only_methods`，Node 的通用调用入口也只允许从 loopback 发起这些方法。Node 的 `/skills` 和 `/skills/sources` 兼容路径转发到该服务；没有提供者时返回 HTTP 503，Node 不承担目录扫描或来源配置。
+报备包含 `metadata.skill_provider.protocol = "dreammate.skills.v1"`，声明 `catalog`、`read`、`copy`、`resolve`、`verify`、`sources`、`add_source`、`remove_source`、`refresh_sources`、`discover_sources` 方法。`copy`、`verify` 与管理来源的方法列入 `metadata.local_only_methods`，Node 的通用调用入口也只允许从 loopback 发起这些方法。`resolve` 是只读元数据解析，可经 Node 网络调用；`verify` 读取调用方工作区，仅限本机回环。Node 的 `/skills` 和 `/skills/sources` 兼容路径转发到该服务；没有提供者时返回 HTTP 503，Node 不承担目录扫描或来源配置。
 
 ```bash
 # 下面命令由 Node 转发给已经报备的 Manager
@@ -48,6 +48,8 @@ dreammate-skills sources
 dreammate-skills list
 dreammate-skills read --skill '检索返回的技能ID' --revision '检索返回的SHA256'
 dreammate-skills read --skill '技能ID' --revision 'SHA256' --resource references/stages.md
+dreammate-skills resolve --input resolve.json [--project-id PROJECT_ID] [--policy pinned|prefer_project]
+dreammate-skills verify --cwd /absolute/workspace [--lock skills.lock.json] [--deep]
 # 一键复制完整技能包到当前工作目录 .agents/skills/<name>/（支持本机或指定 --node 远端节点）
 dreammate-skills copy --skill '技能ID' --revision 'SHA256' [--node DEVICE] [--cwd PATH] [--name DIR] [--overwrite]
 ```
@@ -84,6 +86,74 @@ if (skills[0]) {
 ```
 
 本包负责来源发现、扫描、去重、版本与资源读取，也保留 `loadSkillsFromDir`、`parseSkillMarkdown`、`archiveSkill`、`listSkillArchive` 和 `installSkillPackage` 等通用包处理 API。`createSkillService` / `serveSkillService` 提供 HTTP 与报备接入。DreamMate 节点发现、跨节点检索、MCP 和模型发现属于 Node；技能正文不作为长期缓存保存。
+
+## L1：确定性解析与工作区验证
+
+`catalog` 摘要增加可选元数据：`origin`、`entry`、`directory_name`、`files_count`、`total_bytes`、`project_id`。`project_id` 是项目真实路径的 SHA-256 前 20 位，用于跨仓关联，不暴露绝对路径。`catalog` 支持 `scope` 与 `project_id` 过滤；来源配置格式保持不变。
+
+`read` 的资源清单在 `path`、`bytes` 之外增加 `sha256`，可直接校验单个资源。整包 `revision` 仍是跨节点稳定的版本身份。
+
+### resolve
+
+```json
+{
+  "requirements": [
+    { "name": "acp-service", "revision": "<64-hex-sha256>" }
+  ],
+  "project_id": "<20-hex-project-id>",
+  "policy": "pinned"
+}
+```
+
+`resolve` 只读、确定性，不调用 embedding。优先级为：精确 revision → manual 来源 → 项目归属 → project/user/system scope → 字节序 source/id。同名同优先级无法唯一确定时返回 `ambiguous`，不会静默选择。
+
+### verify 与 lock
+
+lock 文件由工作区装配方（例如 1ACP）生成，Skill Manager 只读取和验证。`copy` 的返回结果包含 `local_sha256`，装配方应直接写入 lock，不要用整包 `revision` 代替：
+
+```json
+{
+  "version": 1,
+  "protocol": "dreammate.skills.v1",
+  "project_id": "<20-hex-project-id>",
+  "manifest_digest": "<64-hex>",
+  "generator": "acp-service/<version>",
+  "skills": [
+    {
+      "name": "acp-service",
+      "directory_name": "acp-service",
+      "revision": "<64-hex>",
+      "source_id": "skills-...",
+      "local_sha256": "<64-hex>",
+      "pinned": true
+    }
+  ]
+}
+```
+
+`verify` 返回 `ok / drift / error`，逐项状态包括：
+
+```text
+ok
+modified
+missing
+foreign
+unmanaged
+revision_changed
+source_unavailable
+```
+
+默认 shallow 模式只读取 lock、复制标记和本地文件哈希；`deep: true` 才会重新扫描来源并逐文件比较。deep 单次最多 16 个技能、声明大小不超过 32 MiB，同一来源只扫描一次。`verify` 仅限 loopback，不写入任何文件。
+
+Node 对应路由：
+
+```text
+POST /skills/resolve
+POST /skills/verify   # loopback-only
+GET  /skills?scope=project&project_id=...
+```
+
+`resolve` 与 `verify` 是 Skill Manager 服务方法，不新增顶层 MCP 工具。面向 1ACP 等工作区装配方的完整边界、调用顺序与 lock 示例见 [Skill Manager L1 集成契约](https://github.com/scottzx/dreammate-node/blob/main/docs/skill-manager-l1-contract.md)。
 
 ## 独立开发与验证
 

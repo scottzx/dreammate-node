@@ -13,7 +13,12 @@ export const SKILL_MANAGER_USAGE = `dreammate-skills — 独立管理本机 Skil
 
   discover [--no-projects]        自动登记常见共享目录和 1session 工作目录内的技能
   sources                        列出已登记来源及扫描状态
-  list                           输出当前技能摘要、内容版本和扫描诊断
+  list [--scope user|system|project] [--project-id ID]
+                                  输出当前技能摘要、内容版本和扫描诊断
+  resolve --input FILE [--project-id ID] [--policy pinned|prefer_project]
+                                  按 JSON 输入确定性解析技能（FILE 为 - 时读 stdin）
+  verify --cwd PATH [--lock FILE] [--deep]
+                                  只读验证工作区技能与 lock/复制标记是否一致
   add --name NAME --dir PATH      登记单个技能包或技能目录
   add --name NAME --project PATH  登记项目的约定技能目录
   remove SOURCE_ID               移除来源，保留技能原文件
@@ -40,6 +45,8 @@ const OPTIONS = {
   config: { type: 'string' }, 'no-projects': { type: 'boolean' },
   skill: { type: 'string' }, revision: { type: 'string' }, resource: { type: 'string' },
   node: { type: 'string' }, cwd: { type: 'string' }, overwrite: { type: 'boolean' },
+  input: { type: 'string' }, lock: { type: 'string' }, deep: { type: 'boolean' },
+  scope: { type: 'string' }, 'project-id': { type: 'string' }, policy: { type: 'string' },
   port: { type: 'string' }, agent: { type: 'string' }, 'no-register': { type: 'boolean' },
   help: { type: 'boolean', short: 'h' },
 } as const;
@@ -54,13 +61,21 @@ function expandedPath(value: string, option: string): string {
   return path.resolve(value === '~' ? homedir() : value.startsWith('~/') ? path.join(homedir(), value.slice(2)) : value);
 }
 
+function readJsonInput(file: string, label: string): unknown {
+  let text: string;
+  try { text = file === '-' ? fs.readFileSync(0, 'utf8') : fs.readFileSync(file, 'utf8'); }
+  catch { throw new Error(`${label} 无法读取: ${file}`); }
+  try { return JSON.parse(text); } catch { throw new Error(`${label} 不是有效 JSON: ${file}`); }
+}
+
 function failedResult(value: unknown): boolean {
   if (!value || typeof value !== 'object') return false;
   if (Array.isArray(value)) return value.some(failedResult);
   const data = value as Record<string, unknown>;
   if (data.error || data.ok === false || data.success === false || data.isError === true
+    || (Array.isArray(data.unresolved) && data.unresolved.length > 0)
     || (Array.isArray(data.diagnostics) && data.diagnostics.length > 0)
-    || (typeof data.status === 'string' && ['error', 'failed', 'unavailable'].includes(data.status))) return true;
+    || (typeof data.status === 'string' && ['error', 'failed', 'unavailable', 'drift'].includes(data.status))) return true;
   return ['sources', 'results', 'source'].some(key => failedResult(data[key]));
 }
 
@@ -90,6 +105,13 @@ export async function runSkillManagerCli(argv: string[]): Promise<number> {
   let copyCwd: string | undefined;
   let copyName: string | undefined;
   let copyOverwrite = false;
+  let resolveInput: string | undefined;
+  let verifyCwd: string | undefined;
+  let verifyLock: string | undefined;
+  let verifyDeep = false;
+  let catalogScope: 'user' | 'system' | 'project' | undefined;
+  let catalogProjectId: string | undefined;
+  let resolvePolicy: 'pinned' | 'prefer_project' | undefined;
   let projects = true;
   let port = 36909;
   let agentUrl: string | undefined;
@@ -101,13 +123,16 @@ export async function runSkillManagerCli(argv: string[]): Promise<number> {
     const { values, positionals } = parsed;
     if (values.help || positionals.length === 0) { console.log(SKILL_MANAGER_USAGE); return 0; }
     command = positionals[0]!;
-    if (!['discover', 'sources', 'list', 'add', 'remove', 'read', 'copy', 'serve', 'install', 'uninstall', 'status'].includes(command)) {
-      throw new Error('子命令必须是 discover、sources、list、add、remove、read、copy、serve、install、uninstall 或 status');
+    if (!['discover', 'sources', 'list', 'add', 'remove', 'read', 'copy', 'resolve', 'verify', 'serve', 'install', 'uninstall', 'status'].includes(command)) {
+      throw new Error('子命令必须是 discover、sources、list、add、remove、read、copy、resolve、verify、serve、install、uninstall 或 status');
     }
     if (positionals.length !== (command === 'remove' ? 2 : 1)) throw new Error('子命令参数数量无效');
     const allowed = command === 'add' ? ['name', 'dir', 'project']
       : command === 'read' ? ['skill', 'revision', 'resource']
       : command === 'copy' ? ['skill', 'revision', 'node', 'agent', 'cwd', 'name', 'overwrite']
+      : command === 'resolve' ? ['input', 'project-id', 'policy']
+      : command === 'verify' ? ['cwd', 'lock', 'deep']
+      : command === 'list' ? ['scope', 'project-id']
       : command === 'discover' ? ['no-projects'] : command === 'serve' ? ['port', 'agent', 'no-projects', 'no-register']
         : command === 'install' ? ['port', 'agent', 'no-projects'] : command === 'status' ? ['port'] : [];
     for (const key of Object.keys(values)) if (!(key === 'config' && command !== 'uninstall' && command !== 'status') && !allowed.includes(key)) {
@@ -149,6 +174,30 @@ export async function runSkillManagerCli(argv: string[]): Promise<number> {
           copyName = values.name;
         }
         copyOverwrite = Boolean(values.overwrite);
+      }
+    } else if (command === 'resolve') {
+      resolveInput = values.input;
+      if (!resolveInput) throw new Error('resolve 需要 --input FILE（- 表示 stdin）');
+      if (values['project-id'] !== undefined) {
+        if (!/^[a-f0-9]{20}$/.test(values['project-id'])) throw new Error('--project-id 必须是 20 位十六进制项目 ID');
+        catalogProjectId = values['project-id'];
+      }
+      if (values.policy !== undefined) {
+        if (values.policy !== 'pinned' && values.policy !== 'prefer_project') throw new Error('--policy 必须是 pinned 或 prefer_project');
+        resolvePolicy = values.policy;
+      }
+    } else if (command === 'verify') {
+      verifyCwd = values.cwd === undefined ? process.cwd() : expandedPath(values.cwd, '--cwd');
+      verifyLock = values.lock === undefined ? undefined : expandedPath(values.lock, '--lock');
+      verifyDeep = Boolean(values.deep);
+    } else if (command === 'list') {
+      if (values.scope !== undefined) {
+        if (values.scope !== 'user' && values.scope !== 'system' && values.scope !== 'project') throw new Error('--scope 必须是 user、system 或 project');
+        catalogScope = values.scope;
+      }
+      if (values['project-id'] !== undefined) {
+        if (!/^[a-f0-9]{20}$/.test(values['project-id'])) throw new Error('--project-id 必须是 20 位十六进制项目 ID');
+        catalogProjectId = values['project-id'];
       }
     }
     projects = !values['no-projects'];
@@ -199,9 +248,14 @@ export async function runSkillManagerCli(argv: string[]): Promise<number> {
     let result: unknown;
     if (command === 'discover') result = await manager.discover({ projects });
     else if (command === 'sources') result = { sources: await manager.list() };
-    else if (command === 'list') result = await manager.catalog();
+    else if (command === 'list') result = await manager.catalog({ ...(catalogScope ? { scope: catalogScope } : {}),
+      ...(catalogProjectId ? { project_id: catalogProjectId } : {}) });
     else if (command === 'add') result = await manager.add(source!);
     else if (command === 'remove') result = await manager.remove(sourceId!);
+    else if (command === 'resolve') result = await manager.resolve({ ...(readJsonInput(resolveInput!, '--input') as object),
+      ...(catalogProjectId ? { project_id: catalogProjectId } : {}), ...(resolvePolicy ? { policy: resolvePolicy } : {}) });
+    else if (command === 'verify') result = await manager.verify({ cwd: verifyCwd!,
+      ...(verifyLock ? { lock: readJsonInput(verifyLock, '--lock') } : {}), ...(verifyDeep ? { deep: true } : {}) });
     else if (command === 'copy') result = await copySkillToWorkspace({
       skillId: skillId!,
       revision: revision!,

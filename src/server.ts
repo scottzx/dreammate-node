@@ -647,10 +647,45 @@ export function createAgent(options: AgentOptions = {}): { server: http.Server; 
           if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200 || !Number.isSafeInteger(offset) || offset < 0 || offset > 1_000_000) {
             return json(res, 400, { error: 'Skill catalog limit must be 1..200 and offset 0..1000000' });
           }
-          const result = await skillRequest('catalog', { limit, offset });
+          const scope = url.searchParams.get('scope') ?? undefined;
+          const projectId = url.searchParams.get('project_id') ?? undefined;
+          if (scope !== undefined && !['user', 'system', 'project'].includes(scope)) return json(res, 400, { error: 'Invalid skill scope' });
+          if (projectId !== undefined && !/^[a-f0-9]{20}$/.test(projectId)) return json(res, 400, { error: 'Invalid project_id' });
+          const result = await skillRequest('catalog', { limit, offset, ...(scope ? { scope } : {}), ...(projectId ? { project_id: projectId } : {}) });
           if (result.status === 200 && result.data && typeof result.data === 'object') {
             return await compressedJson(req, res, { ...result.data, node: identity.name });
           }
+          return json(res, result.status, result.data);
+        }
+
+        if (pathname === '/skills/resolve' && req.method === 'POST') {
+          const result = await skillRequest('resolve', JSON.parse(await readBody(req)));
+          if (result.status === 200 && result.data && typeof result.data === 'object') {
+            const data = result.data as Record<string, unknown>;
+            const withNode = (item: unknown): unknown => {
+              if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+              const { description: _description, ...rest } = item as Record<string, unknown>;
+              return { ...rest, node: identity.name };
+            };
+            const resolved = Array.isArray(data.resolved) ? data.resolved.map(item => {
+              const base = withNode(item);
+              if (!base || typeof base !== 'object' || Array.isArray(base)) return base;
+              const record = base as Record<string, unknown>;
+              return { ...record, ...(Array.isArray(record.alternatives) ? { alternatives: record.alternatives.map(withNode) } : {}) };
+            }) : data.resolved;
+            const unresolved = Array.isArray(data.unresolved) ? data.unresolved.map(item => {
+              if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+              const record = item as Record<string, unknown>;
+              return { ...record, ...(Array.isArray(record.candidates) ? { candidates: record.candidates.map(withNode) } : {}) };
+            }) : data.unresolved;
+            return await compressedJson(req, res, { ...data, resolved, unresolved });
+          }
+          return json(res, result.status, result.data);
+        }
+
+        if (pathname === '/skills/verify' && req.method === 'POST') {
+          if (!local) return json(res, 403, { error: 'Skill verification is loopback-only' });
+          const result = await skillRequest('verify', JSON.parse(await readBody(req)));
           return json(res, result.status, result.data);
         }
 

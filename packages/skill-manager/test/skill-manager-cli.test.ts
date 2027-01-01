@@ -105,6 +105,35 @@ test('independent CLI registers, versions, reads and removes a source without ed
   assert.equal(fs.existsSync(path.join(source, 'SKILL.md')), true);
 });
 
+test('independent CLI resolves pinned skills and verifies a workspace lock', async t => {
+  const f = fixture(t);
+  const source = path.join(f.root, 'source');
+  const workspace = path.join(f.root, 'workspace');
+  skill(path.join(source, 'alpha'), 'alpha');
+  fs.mkdirSync(workspace);
+  assert.equal((await cli(f, ['add', '--name', 'local', '--dir', source])).code, 0);
+  const summary = JSON.parse((await cli(f, ['list'])).stdout).skills[0];
+  const input = path.join(f.root, 'resolve.json');
+  fs.writeFileSync(input, JSON.stringify({ requirements: [{ name: 'alpha', revision: summary.revision }], policy: 'pinned' }));
+  const resolved = await cli(f, ['resolve', '--input', input]);
+  assert.equal(resolved.code, 0, resolved.stdout);
+  assert.equal(JSON.parse(resolved.stdout).resolved[0].revision, summary.revision);
+  const copied = await cli(f, ['copy', '--skill', summary.id, '--revision', summary.revision, '--cwd', workspace]);
+  assert.equal(copied.code, 0, copied.stdout);
+  const copy = JSON.parse(copied.stdout);
+  const lock = path.join(f.root, 'lock.json');
+  fs.writeFileSync(lock, JSON.stringify({ version: 1, protocol: 'dreammate.skills.v1', skills: [{
+    name: 'alpha', directory_name: copy.directory_name, revision: copy.revision, local_sha256: copy.local_sha256,
+  }] }));
+  const verified = await cli(f, ['verify', '--cwd', workspace, '--lock', lock, '--deep']);
+  assert.equal(verified.code, 0, verified.stdout);
+  assert.equal(JSON.parse(verified.stdout).status, 'ok');
+  fs.appendFileSync(path.join(copy.target_dir, 'SKILL.md'), 'drift');
+  const drifted = await cli(f, ['verify', '--cwd', workspace, '--lock', lock]);
+  assert.equal(drifted.code, 1, drifted.stdout);
+  assert.equal(JSON.parse(drifted.stdout).status, 'drift');
+});
+
 test('independent CLI accepts project and home paths and shares the default configuration location', async t => {
   const f = fixture(t);
   const project = path.join(f.home, 'tesla');

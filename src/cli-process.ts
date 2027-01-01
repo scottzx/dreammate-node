@@ -21,6 +21,7 @@ export const CLI_OPTIONS = {
   service: { type: 'string' }, method: { type: 'string' },
   skill: { type: 'string' }, params: { type: 'string' },
   source: { type: 'string' }, revision: { type: 'string' }, resource: { type: 'string' },
+  scope: { type: 'string' }, 'project-id': { type: 'string' },
   query: { type: 'string' }, keyword: { type: 'string' }, kind: { type: 'string' }, action: { type: 'string' },
   limit: { type: 'string' }, offset: { type: 'string' }, 'max-chars': { type: 'string' },
   'include-disabled': { type: 'boolean' }, all: { type: 'boolean' },

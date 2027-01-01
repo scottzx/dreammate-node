@@ -21,7 +21,8 @@ const schema = (properties: Record<string, Schema> = {}, required: string[] = []
 const sourceIdSchema = { type: 'string', pattern: '^skills-[A-Za-z0-9_-]{1,64}$' };
 export const SKILL_SERVICE_METHODS: Record<string, SkillServiceMethod> = {
   catalog: { description: 'List published skill summaries and content revisions, without loading full guides.',
-    parameters: schema({ limit: { type: 'integer', minimum: 1, maximum: 200, default: 200 }, offset: { type: 'integer', minimum: 0, default: 0 } }),
+    parameters: schema({ limit: { type: 'integer', minimum: 1, maximum: 200, default: 200 }, offset: { type: 'integer', minimum: 0, default: 0 },
+      scope: { type: 'string', enum: ['user', 'system', 'project'] }, project_id: { type: 'string', pattern: '^[a-f0-9]{20}$' } }),
     returns: schema({ skills: { type: 'array' }, diagnostics: { type: 'array' }, total: { type: 'integer' }, has_more: { type: 'boolean' }, next_offset: { type: ['integer', 'null'] } }) },
   read: { description: 'Read the complete guide or a package resource at an exact content revision.',
     parameters: schema({ skill_id: { type: 'string', minLength: 1, maxLength: 256 }, revision: { type: 'string', pattern: '^[a-fA-F0-9]{64}$' },
@@ -35,6 +36,17 @@ export const SKILL_SERVICE_METHODS: Record<string, SkillServiceMethod> = {
       name: { type: 'string', minLength: 1, maxLength: 128, description: 'Optional target directory name under .agents/skills/' },
       overwrite: { type: 'boolean', default: false, description: 'Overwrite an existing locally modified or unmanaged directory (default false)' },
     }, ['skill_id', 'revision', 'cwd']) },
+  resolve: { description: 'Resolve skill names or ids to deterministic, revision-pinned package identities without writing files.',
+    parameters: schema({
+      requirements: { type: 'array', minItems: 1, maxItems: 64, items: { type: 'object',
+        properties: { name: { type: 'string', minLength: 1, maxLength: 128 }, skill_id: { type: 'string', minLength: 1, maxLength: 256 },
+          revision: { type: 'string', pattern: '^[a-fA-F0-9]{64}$' }, source_id: { type: 'string', pattern: '^skills-[A-Za-z0-9_-]{1,64}$' } },
+        additionalProperties: false, anyOf: [{ required: ['name'] }, { required: ['skill_id'] }] } },
+      project_id: { type: 'string', pattern: '^[a-f0-9]{20}$' },
+      policy: { type: 'string', enum: ['pinned', 'prefer_project'], default: 'prefer_project' },
+    }, ['requirements']) },
+  verify: { description: 'Read-only verification of copied skills against a project skill lock or their copy markers.',
+    parameters: schema({ cwd: { type: 'string', minLength: 1, maxLength: 4096 }, lock: { type: 'object' }, deep: { type: 'boolean', default: false } }, ['cwd']) },
   sources: { description: 'List local skill source directories and their scan status.', parameters: schema() },
   add_source: { description: 'Publish one local skill directory or the skill directories within a project.',
     parameters: { ...schema({ name: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,64}$' }, dir: { type: 'string', minLength: 1, maxLength: 4096 },
@@ -96,12 +108,15 @@ function sourceId(value: unknown): string {
 
 async function invoke(manager: SkillSourceManager, method: string, value: unknown, agentUrl: string): Promise<unknown> {
   if (method === 'catalog') {
-    const input = parameters(value, ['limit', 'offset']);
+    const input = parameters(value, ['limit', 'offset', 'scope', 'project_id']);
     const limit = input.limit ?? 200;
     const offset = input.offset ?? 0;
     if (!Number.isSafeInteger(limit) || (limit as number) < 1 || (limit as number) > 200
       || !Number.isSafeInteger(offset) || (offset as number) < 0) throw new SkillSourceError(400, 'Invalid catalog pagination');
-    const catalog = await manager.catalog();
+    if (input.scope !== undefined && !['user', 'system', 'project'].includes(String(input.scope))) throw new SkillSourceError(400, 'Invalid catalog scope');
+    if (input.project_id !== undefined && (typeof input.project_id !== 'string' || !/^[a-f0-9]{20}$/.test(input.project_id))) throw new SkillSourceError(400, 'Invalid project_id');
+    const catalog = await manager.catalog({ ...(input.scope ? { scope: input.scope as 'user' | 'system' | 'project' } : {}),
+      ...(typeof input.project_id === 'string' ? { project_id: input.project_id } : {}) });
     const skills = catalog.skills.slice(offset as number, (offset as number) + (limit as number));
     const next = (offset as number) + skills.length;
     return { skills, diagnostics: catalog.diagnostics, total: catalog.skills.length,
@@ -144,6 +159,14 @@ async function invoke(manager: SkillSourceManager, method: string, value: unknow
       manager,
       agentUrl,
     });
+  }
+  if (method === 'resolve') {
+    parameters(value, ['requirements', 'project_id', 'policy']);
+    return manager.resolve(value);
+  }
+  if (method === 'verify') {
+    parameters(value, ['cwd', 'lock', 'deep']);
+    return manager.verify(value);
   }
   if (method === 'sources') { parameters(value, []); return { sources: await manager.list() }; }
   if (method === 'add_source') {
@@ -246,7 +269,7 @@ export function createSkillService(options: SkillServiceOptions = {}): SkillServ
     port: (server.address() as AddressInfo | null)?.port ?? port,
     reachability: 'localhost', health: '/health', execution: 'http', methods: SKILL_SERVICE_METHODS,
     metadata: { skill_provider: { protocol: SKILL_PROVIDER_PROTOCOL, instance_id: instance }, invoke_timeout_ms: 65_000,
-      local_only_methods: ['copy', 'sources', 'add_source', 'remove_source', 'refresh_sources', 'discover_sources'] },
+      local_only_methods: ['copy', 'verify', 'sources', 'add_source', 'remove_source', 'refresh_sources', 'discover_sources'] },
   });
 
   async function request(method: string, route: string, input?: unknown, headers: Record<string, string> = {}): Promise<{ ok: boolean; status: number; data?: unknown; etag?: string }> {

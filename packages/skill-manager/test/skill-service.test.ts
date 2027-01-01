@@ -116,12 +116,39 @@ test('independent provider exposes versioned catalog/read and strict source mana
   assert.equal((await invoke(base, 'remove_source', { id: 'skills-tesla' })).status, 200);
   assert.deepEqual((await data<{ sources: SkillSourceStatus[] }>(invoke(base, 'sources'))).sources, []);
   assert.equal(fs.existsSync(path.join(f.source, skill.name, 'SKILL.md')), true);
-  assert.deepEqual(service.descriptor.metadata.local_only_methods, ['copy', 'sources', 'add_source', 'remove_source', 'refresh_sources', 'discover_sources']);
+  assert.deepEqual(service.descriptor.metadata.local_only_methods, ['copy', 'verify', 'sources', 'add_source', 'remove_source', 'refresh_sources', 'discover_sources']);
   assert.equal(service.descriptor.metadata.skill_provider.protocol, 'dreammate.skills.v1');
   for (const descriptor of Object.values(SKILL_SERVICE_METHODS)) {
     assert.equal(descriptor.parameters.type, 'object');
     assert.equal(descriptor.parameters.additionalProperties, false);
   }
+});
+
+test('provider exposes deterministic resolve and loopback-only verify contracts', async t => {
+  const f = fixture(t);
+  const service = await serveSkillService({ manager: f.manager, port: 0, register: false });
+  t.after(() => service.close());
+  const base = `http://127.0.0.1:${service.descriptor.port}`;
+  await invoke(base, 'add_source', { name: 'tesla', dir: f.source });
+  const skill = (await data<CatalogPage>(invoke(base, 'catalog'))).skills[0]!;
+  const resolved = await data<{ resolved: Array<{ id: string; revision: string; directory_name: string }>; unresolved: unknown[] }>(
+    invoke(base, 'resolve', { requirements: [{ name: skill.name, revision: skill.revision }], policy: 'pinned' }));
+  assert.equal(resolved.unresolved.length, 0);
+  assert.equal(resolved.resolved[0]!.id, skill.id);
+  assert.equal(resolved.resolved[0]!.revision, skill.revision);
+  assert.equal(resolved.resolved[0]!.directory_name, skill.name);
+  const copied = await data<{ directory_name: string; revision: string; local_sha256: string; target_dir: string }>(
+    invoke(base, 'copy', { skill_id: skill.id, revision: skill.revision, cwd: f.root }));
+  const lock = { version: 1, protocol: 'dreammate.skills.v1', skills: [{
+    name: skill.name, directory_name: copied.directory_name, revision: copied.revision, local_sha256: copied.local_sha256,
+  }] };
+  const verified = await data<{ status: string; items: Array<{ state: string }> }>(invoke(base, 'verify', { cwd: f.root, lock }));
+  assert.equal(verified.status, 'ok');
+  assert.equal(verified.items[0]!.state, 'ok');
+  assert.equal((await invoke(base, 'verify', { cwd: f.root, lock, deep: 'yes' })).status, 400);
+  assert.equal((await invoke(base, 'resolve', { requirements: [] })).status, 400);
+  assert.equal((await invoke(base, 'resolve', { requirements: [{ name: skill.name }], extra: true })).status, 400);
+  assert.equal((await invoke(base, 'verify', { cwd: f.root, lock: { version: 2, skills: [] } })).status, 400);
 });
 
 test('provider rejects unknown fields, wrong parameter types, invalid versions and traversal before executing methods', async t => {

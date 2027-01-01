@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.26.0 — 2026-12-06
+
+- Extend the `dreammate.skills.v1` gateway contract with optional catalog metadata (`origin`, `entry`, `directory_name`, `files_count`, `total_bytes`, `project_id`) and `scope` / `project_id` filtering.
+- Add loopback-only `POST /skills/verify` and read-only `POST /skills/resolve` proxy routes; resolve results carry the serving node identity, while verification never leaves the owning machine.
+- Preserve new skill summary fields through catalog validation instead of silently dropping them, and expose the same filters through `dreammate_search_skills`.
+- Keep `resolve` / `verify` out of the top-level MCP tool surface; they remain Skill Manager service methods for workspace provisioners.
+
 ## 0.25.0 — 2026-12-05
 
 - Add an independently loadable `dreammate-host-switcher` row inside the embedded DSH plugin. It keeps one official DSH shell and switches the active Host from the sidebar; HTTP RPC, WebSocket streams, cookies, and upstream credentials stay behind a same-origin authenticated proxy. The first version switches by one reload and supports `ws`/`wss` as well as `http`/`https`.
