@@ -1163,13 +1163,78 @@ div:has(> div > [data-slot="sidebar"]):not([data-rightbar-collapsed="true"]) {
     }
   }catch(e){}
 
+  var lastParentDelivered=initialSession;
+  var lastReportedToParent='';
+
+  function notifyParentSession(sid,urgent){
+    if(!sid||typeof sid!=='string') return;
+    if(!window.parent||window.parent===window) return;
+    if(!urgent&&(sid===lastParentDelivered||sid===lastReportedToParent)) return;
+    lastReportedToParent=sid;
+    try{
+      window.parent.postMessage({
+        type:'dreammate:embed-session-selected',
+        targetKey:cfg.targetKey,
+        sessionId:sid,
+        urgent:Boolean(urgent)
+      },location.origin);
+    }catch(e){}
+  }
+
   function deliverSession(sid){
     if(!sid) return;
+    lastParentDelivered=sid;
+    lastReportedToParent=sid;
     window.__DSH_EMBED_MODE__.sessionId=sid;
     window.__DSH_EMBED_PENDING_SESSION__=sid;
     if(typeof window.__DSH_EMBED_OPEN_SESSION__==='function'){
       try{window.__DSH_EMBED_OPEN_SESSION__(sid);}catch(e){}
     }
+  }
+
+  // Detect in-embed session navigation (e.g. clicking an A2A subtask owned by the outer host)
+  // via DSH's persisted selection key so the outer host can hand off locally without nesting.
+  try{
+    var origSetItem=Storage.prototype.setItem;
+    if(origSetItem){
+      Storage.prototype.setItem=function(key,val){
+        var ret=origSetItem.apply(this,arguments);
+        if(this===window.localStorage&&key==='dsh.sessions.current'&&typeof val==='string'){
+          try{
+            var parsed=JSON.parse(val);
+            var sid=typeof parsed==='string'?parsed:(parsed&&typeof parsed.sessionId==='string'?parsed.sessionId:'');
+            if(sid) notifyParentSession(sid,false);
+          }catch(e){}
+        }
+        return ret;
+      };
+    }
+  }catch(e){}
+
+  // Fallback observer: if an in-embed session hits a write-lock or preset error, ask the outer host to route it.
+  if(typeof MutationObserver==='function'){
+    var embedLockRe=/(?:session\s+"([A-Za-z0-9][A-Za-z0-9._-]{0,127})"\s+is already owned by an active write handle|resume failed for session\s+"([A-Za-z0-9][A-Za-z0-9._-]{0,127})")/i;
+    var embedScanTimer=null;
+    var lastErrSid='';
+    var scanEmbedLock=function(){
+      embedScanTimer=null;
+      var txt=document.body?document.body.innerText:'';
+      var m=embedLockRe.exec(txt);
+      var sid=m?(m[1]||m[2]):'';
+      if(!sid){lastErrSid='';return;}
+      if(sid===lastErrSid) return;
+      lastErrSid=sid;
+      notifyParentSession(sid,true);
+    };
+    var startEmbedObserver=function(){
+      if(!document.body) return;
+      var obs=new MutationObserver(function(){
+        if(!embedScanTimer) embedScanTimer=setTimeout(scanEmbedLock,160);
+      });
+      obs.observe(document.body,{childList:true,subtree:true,characterData:true});
+    };
+    if(document.body) startEmbedObserver();
+    else document.addEventListener('DOMContentLoaded',startEmbedObserver);
   }
 
   window.addEventListener('message',function(event){

@@ -813,6 +813,8 @@ window.__ModuleLoader__.load({
       // left sidebar remains completely untouched while the right conversation pane
       // loads any target device/profile session on demand.
       const embedState = { current: null, listeners: new Set(), frameWindow: null, dismissedSessionId: '' };
+      let injectedUiWorkspace = null;
+      let injectedSessions = null;
       const takeoverCooldown = new Map();
       const notifyEmbed = () => {
         for (const fn of embedState.listeners) {
@@ -831,7 +833,7 @@ window.__ModuleLoader__.load({
 
       const findFallbackTargetByPreset = (sessionId, explicitPreset) => {
         const hs = ensureHs();
-        const sessions = readServiceSafe(ctx, 'sessions');
+        const sessions = injectedSessions || readServiceSafe(ctx, 'sessions');
         const recordedPreset = explicitPreset
           || sessions?.list?.getSnapshot?.()?.byId?.[sessionId]?.projectionValues?.agentPreset
           || '';
@@ -1311,8 +1313,68 @@ window.__ModuleLoader__.load({
       }));
       hs.tryTakeOverLockedSession = tryTakeOverLockedSession;
 
+      const openLocalSessionInOuter = async (sessionId) => {
+        if (!sessionId) return false;
+        const uiWorkspace = injectedUiWorkspace || readServiceSafe(ctx, 'uiWorkspace');
+        const sessions = injectedSessions || readServiceSafe(ctx, 'sessions');
+        if (typeof uiWorkspace?.openSession !== 'function') return false;
+        const hasSummary = Boolean(sessions?.list?.getSnapshot?.()?.byId?.[sessionId]);
+        if (!hasSummary && typeof sessions?.refresh === 'function') {
+          try { await sessions.refresh(); } catch { /* best-effort */ }
+        }
+        try {
+          uiWorkspace.openSession(sessionId);
+          return true;
+        } catch {
+          if (typeof sessions?.refresh === 'function') {
+            try { await sessions.refresh(); } catch { /* ignore */ }
+          }
+          try { uiWorkspace.openSession(sessionId); return true; } catch { return false; }
+        }
+      };
+
+      const handleEmbedChildSessionSelected = async (data) => {
+        const sessionId = extractSessionId(data?.sessionId);
+        const sourceTargetKey = typeof data?.targetKey === 'string' ? data.targetKey : '';
+        if (!sessionId) return;
+        const cur = embedState.current;
+        if (!cur || (sourceTargetKey && cur.targetKey !== sourceTargetKey)) return;
+        if (!data?.urgent && cur.sessionId === sessionId) return;
+
+        const owner = await resolveOwner(sessionId, { fresh: Boolean(data?.urgent) });
+        if (!embedState.current || embedState.current.targetKey !== cur.targetKey) return;
+
+        // Case 1: Owned by the outer host itself (e.g. desk -> superagent embed -> subtask locked by desk).
+        // Hand off directly back to the outer native host instead of nesting another iframe.
+        if (owner && owner.ok && owner.owned && owner.self) {
+          const prevTargetKey = cur.targetKey;
+          closeEmbeddedSession({ restoreConversation: true, userDismissed: false });
+          const parked = iframePool.get(prevTargetKey);
+          if (parked) parked.lastSessionId = '';
+          await openLocalSessionInOuter(sessionId);
+          return;
+        }
+
+        // Case 2: Owned by a third local profile -> switch sibling embed at the outer level (flat, never nested).
+        if (owner && owner.ok && owner.owned && !owner.self && !owner.external && owner.targetKey && owner.targetKey !== cur.targetKey) {
+          openEmbeddedSession({
+            targetKey: owner.targetKey,
+            sessionId,
+            deviceLabel: owner.deviceLabel,
+            profileLabel: owner.label || owner.profileId,
+          });
+          return;
+        }
+
+        // Case 3: Still belongs to the current embedded target (or unowned) -> sync state in place.
+        cur.sessionId = sessionId;
+        const entry = iframePool.get(cur.targetKey);
+        if (entry) entry.lastSessionId = sessionId;
+      };
+
       // Cross-frame API: allow same-origin panels (such as A2A workbench) to open any
-      // cross-device or cross-profile session inside the right pane without switching host.
+      // cross-device or cross-profile session inside the right pane without switching host,
+      // and allow embedded iframes to hand off local-host sessions back to the outer shell.
       const onMessage = (event) => {
         if (event.origin !== window.location.origin) return;
         const data = event.data;
@@ -1323,6 +1385,10 @@ window.__ModuleLoader__.load({
             deviceLabel: typeof data.deviceLabel === 'string' ? data.deviceLabel : undefined,
             profileLabel: typeof data.profileLabel === 'string' ? data.profileLabel : undefined,
           });
+          return;
+        }
+        if (data && data.type === 'dreammate:embed-session-selected' && typeof data.sessionId === 'string' && data.sessionId) {
+          void handleEmbedChildSessionSelected(data);
         }
       };
       window.addEventListener('message', onMessage);
@@ -1370,11 +1436,19 @@ window.__ModuleLoader__.load({
 
       const watchWorkspace = (scopeCtx) => {
         const uiWorkspace = readServiceSafe(scopeCtx, 'uiWorkspace');
+        injectedUiWorkspace = uiWorkspace || injectedUiWorkspace;
+        scopeCtx.effect(() => () => {
+          if (injectedUiWorkspace === uiWorkspace) injectedUiWorkspace = null;
+        });
         watchSelectionStore(scopeCtx, uiWorkspace?.selection);
       };
 
       const watchSessions = (scopeCtx) => {
         const sessions = readServiceSafe(scopeCtx, 'sessions');
+        injectedSessions = sessions || injectedSessions;
+        scopeCtx.effect(() => () => {
+          if (injectedSessions === sessions) injectedSessions = null;
+        });
         watchSelectionStore(scopeCtx, sessions?.active);
       };
 
